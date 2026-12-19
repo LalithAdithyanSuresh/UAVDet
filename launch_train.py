@@ -592,24 +592,73 @@ def setup_venv(args, state):
 
     target = os.path.abspath(os.path.expanduser(args.venv)) if args.venv else os.path.join(ROOT, ".venv")
     pys = python_candidates()
+    created = False
     if pys:
         py, v = pys[0]
         log(f"Creating virtualenv at {target} with {py} (Python {v[0]}.{v[1]})")
         res = run([py, "-m", "venv", target], check=False, capture=True)
-        if res.returncode != 0:
-            raise LaunchError(
-                f"python -m venv failed:\n{res.stderr.strip()}\n"
-                f"On Ubuntu: sudo apt install python{v[0]}.{v[1]}-venv  (or install 'uv' and re-run).")
-    elif shutil.which("uv"):
-        log(f"No system Python 3.8-3.11 found; creating {target} with uv (Python 3.10)")
-        run(["uv", "venv", "--seed", "--python", "3.10", target])
-    else:
+        created = res.returncode == 0
+        if not created:
+            log(f"python -m venv failed ({res.stderr.strip()[-200:]}); trying a self-contained Python instead.")
+            shutil.rmtree(target, ignore_errors=True)
+    if not created:
+        created = make_venv_without_sudo(target)
+    if not created:
         raise LaunchError(
-            "PyTorch 2.1 needs Python 3.8-3.11 and none was found. Install one (e.g. "
-            "'sudo apt install python3.10-venv') or install uv: "
-            "curl -LsSf https://astral.sh/uv/install.sh | sh")
+            "PyTorch 2.1 needs Python 3.8-3.11. None was found, and neither uv nor conda could provide one.\n"
+            "Fix one of these and re-run (no sudo needed):\n"
+            "  * check internet access to github.com / pypi.org (uv downloads Python 3.10), or\n"
+            "  * make 'conda' available (conda create -p <dir> python=3.10), or\n"
+            "  * pass --venv /path/to/an/existing/python3.10/venv")
     state["venv"] = target
     run([venv_python(target), "-m", "pip", "install", "-q", "--upgrade", "pip", "setuptools<70", "wheel"])
+
+
+def find_or_install_uv():
+    """uv binary: on PATH, or pip-installed into <root>/.cache/uv-tool (no sudo, no ~)."""
+    uv = shutil.which("uv")
+    if uv:
+        return uv
+    tool_dir = os.path.join(ROOT, ".cache", "uv-tool")
+    local = os.path.join(tool_dir, "bin", "uv")
+    if os.path.exists(local):
+        return local
+    log(f"Installing uv into {tool_dir} ...")
+    res = run([sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
+               "--target", tool_dir, "uv"], check=False, capture=True)
+    if res.returncode == 0 and os.path.exists(local):
+        return local
+    log("Could not pip-install uv: " + (res.stdout + res.stderr).strip()[-300:])
+    return None
+
+
+def make_venv_without_sudo(target):
+    """Python 3.10 venv with no system Python 3.8-3.11 and no sudo. Everything under <root>/.cache."""
+    uv = find_or_install_uv()
+    if uv:
+        log(f"Creating {target} with uv-managed Python 3.10 (downloaded into {os.environ.get('UV_PYTHON_INSTALL_DIR')})")
+        env = os.environ.copy()
+        env["UV_PYTHON_PREFERENCE"] = "only-managed"  # ignore the too-new system/conda Python
+        res = run([uv, "venv", "--seed", "--python", "3.10", target], check=False, capture=True, env=env)
+        if res.returncode == 0 and os.path.exists(venv_python(target)):
+            return True
+        log("uv could not create the venv: " + (res.stdout + res.stderr).strip()[-300:])
+        shutil.rmtree(target, ignore_errors=True)
+    conda = shutil.which("mamba") or shutil.which("conda") or os.environ.get("CONDA_EXE")
+    if conda:
+        prefix = os.path.join(ROOT, ".cache", "py310")
+        if not os.path.exists(os.path.join(prefix, "bin", "python3.10")):
+            log(f"Creating a Python 3.10 with conda at {prefix}")
+            res = run([conda, "create", "-y", "-q", "-p", prefix, "--override-channels", "-c", "conda-forge",
+                       "python=3.10", "pip"], check=False, capture=True, timeout=1800)
+            if res.returncode != 0:
+                log("conda could not create Python 3.10: " + (res.stdout + res.stderr).strip()[-300:])
+                return False
+        res = run([os.path.join(prefix, "bin", "python3.10"), "-m", "venv", target], check=False, capture=True)
+        if res.returncode == 0:
+            return True
+        log("venv from the conda Python failed: " + res.stderr.strip()[-300:])
+    return False
 
 
 def pip(state, *pkgs, extra=(), check=True):
