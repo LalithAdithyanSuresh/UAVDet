@@ -44,7 +44,7 @@ python3 launch_train.py --dataset dota1.0 --num-gpus 1 --data-root /home/jovyan/
 |---|---|---|
 | Too few GPUs | stops and says how many exist | `--allow-fewer-gpus` trains on whatever is free |
 | GPUs | the N least-busy GPUs with no processes, ≤1500 MiB used, ≤10 % util | `--num-gpus`, `--gpus 1,3,5,7`, `--max-mem-used`, `--max-util`, `--wait-for-gpus 60` |
-| Batch | 8 per GPU (VisDrone) or 4 per GPU (DOTA, 1024 px), gradient accumulation chosen so the effective batch stays 64 (same as the reported results) | `--batch-size`, `--effective-batch` |
+| Batch | measured automatically: real forward/backward/optimizer steps at the training size with AMP and dense boxes, doubling 1, 2, 4, ... until memory runs out, keeping 15 % free. Gradient accumulation keeps the effective batch at 64 (same as the reported results). Cached per GPU model in `.cache/batch_probe.json`; lowered automatically after a real OOM | `--batch-size N` (manual), `--no-auto-batch`, `--batch-margin`, `--max-batch`, `--reprobe-batch`, `--effective-batch` |
 | DataLoader workers | from the CPU count (2–10 per GPU) | `--workers` |
 | Dataset | VisDrone | `--dataset visdrone` or `--dataset dota1.0` |
 | Config | `uavdet_fast_multigpu_visdrone.py` / `uavdet_fast_multigpu_dota.py` in `configs/uavdet/` | `--config` |

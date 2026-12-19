@@ -1138,6 +1138,184 @@ def split_dota(img_dir, lbl_dir, out_dir, out_json, tile, gap, keep_empty):
     print(f"[split] {out_json}: {len(jobs)} images -> {len(images)} tiles, {len(annotations)} boxes", flush=True)
 
 
+# ── Automatic batch size ─────────────────────────────────────────────────────
+def gt_per_image_p99(ann_json):
+    """99th-percentile number of boxes per training image (memory of the label assigner grows with it)."""
+    try:
+        with open(ann_json, encoding="utf-8") as f:
+            d = json.load(f)
+        counts = collections.Counter(a["image_id"] for a in d["annotations"])
+        vals = sorted(counts.values())
+        return vals[int(0.99 * (len(vals) - 1))] if vals else 100
+    except Exception:  # noqa: BLE001
+        return 300
+
+
+def auto_batch_size(args, state, gpus, ngpu):
+    """Largest power-of-two batch per GPU that fits with a safety margin, measured with real
+    forward+backward+optimizer steps at the training input size under AMP. Cached per GPU model."""
+    ds = DATASETS[args.dataset]
+    side = 1024 if args.dataset == "dota1.0" else 640
+    max_bs = max(1, args.max_batch or args.effective_batch // ngpu)  # never exceed the effective batch
+    ann = os.path.join(REPO, ds["coco_root"], ds["splits"]["train"][1])
+    n_gt = int(min(1500, max(50, gt_per_image_p99(ann) * 1.5)))  # Mosaic can pack more objects
+    cfg_path = os.path.join(REPO, args.config)
+    key = "|".join([state["gpu_names"].get(str(gpus[0]), "GPU"), f"{state.get('vram_gb', 0):.0f}GB",
+                    args.dataset, args.config, str(int(os.path.getmtime(cfg_path))), f"gt{n_gt}",
+                    f"scan={'cuda' if state.get('scan_kernel') else 'torch'}", f"margin={args.batch_margin}"])
+    cache_file = os.path.join(ROOT, ".cache", "batch_probe.json")
+    state["batch_key"] = key
+    cache = {}
+    if os.path.exists(cache_file):
+        try:
+            with open(cache_file) as f:
+                cache = json.load(f)
+        except Exception:  # noqa: BLE001
+            cache = {}
+    if key in cache and not args.reprobe_batch:
+        bs = min(cache[key]["batch_size"], max_bs)
+        log(f"Auto batch size (cached for this GPU/config): {bs}/GPU. --reprobe-batch to measure again.")
+        return bs
+
+    log(f"Measuring the largest batch that fits on GPU {gpus[0]} ({side}px, AMP, {n_gt} boxes/image, "
+        f"{int(args.batch_margin * 100)}% memory margin, max {max_bs})... ~1-3 min")
+    out = os.path.join(ROOT, ".cache", "tmp", f"probe_{os.getpid()}.json")
+    env = build_env(state)
+    env.update({"CUDA_VISIBLE_DEVICES": str(gpus[0]), "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+                "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"})
+    res = run([venv_python(state["venv"]), os.path.abspath(__file__), "_probe_batch", cfg_path, str(side),
+               str(max_bs), str(n_gt), str(args.batch_margin), out], env=env, cwd=REPO, check=False,
+              capture=True, timeout=1800)
+    for line in res.stdout.splitlines():
+        if line.startswith("[probe]"):
+            log(line)
+    try:
+        with open(out) as f:
+            result = json.load(f)
+        os.remove(out)
+        bs = int(result["batch_size"])
+    except Exception:  # noqa: BLE001
+        log("Batch probe failed; using the default batch size.\n" +
+            "\n".join((res.stdout + res.stderr).strip().splitlines()[-12:]))
+        return None
+    if bs < 1:
+        log("Even batch 1 did not fit in the probe; using 1.")
+        bs = 1
+    cache[key] = {"batch_size": bs, "measured": time.strftime("%Y-%m-%d %H:%M"), "trials": result.get("trials")}
+    with open(cache_file, "w") as f:
+        json.dump(cache, f, indent=1)
+    return bs
+
+
+def remember_oom_batch(args, state, bs):
+    """After a real OOM, lower the cached value so the next run starts from what worked."""
+    cache_file = os.path.join(ROOT, ".cache", "batch_probe.json")
+    try:
+        with open(cache_file) as f:
+            cache = json.load(f)
+        v = cache.get(state.get("batch_key"), {})
+        if v.get("batch_size", 0) > bs:
+            v["batch_size"] = bs
+        with open(cache_file, "w") as f:
+            json.dump(cache, f, indent=1)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def probe_batch(cfg_path, side, max_bs, n_gt, margin, out_json):
+    """Runs inside the venv on one GPU (subcommand _probe_batch)."""
+    import copy
+    import torch
+    from mmengine.config import Config
+    from mmengine.structures import InstanceData
+    from mmdet.registry import MODELS
+    from mmdet.structures import DetDataSample
+    from mmdet.utils import register_all_modules
+
+    side, max_bs, n_gt, margin = int(side), int(max_bs), int(n_gt), float(margin)
+    register_all_modules(init_default_scope=True)
+    cfg = Config.fromfile(cfg_path)
+    mcfg = copy.deepcopy(cfg.model.to_dict() if hasattr(cfg.model, "to_dict") else dict(cfg.model))
+
+    def no_syncbn(o):
+        if isinstance(o, dict):
+            for k, v in list(o.items()):
+                if k == "type" and v == "SyncBN":
+                    o[k] = "BN"
+                else:
+                    no_syncbn(v)
+        elif isinstance(o, (list, tuple)):
+            for v in o:
+                no_syncbn(v)
+    no_syncbn(mcfg)
+    num_classes = mcfg.get("bbox_head", {}).get("num_classes", 10)
+    torch.backends.cudnn.benchmark = True
+    model = MODELS.build(mcfg).cuda().train()
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-5)
+    scaler = torch.cuda.amp.GradScaler()
+    free0, total = torch.cuda.mem_get_info()
+    budget = free0 * (1 - margin)
+    print(f"[probe] GPU free {free0 / 2**30:.1f} / {total / 2**30:.1f} GiB, budget {budget / 2**30:.1f} GiB",
+          flush=True)
+
+    def samples(bs):
+        out = []
+        for _ in range(bs):
+            s = DetDataSample(metainfo=dict(img_shape=(side, side), pad_shape=(side, side),
+                                            ori_shape=(side, side), batch_input_shape=(side, side),
+                                            scale_factor=(1.0, 1.0)))
+            xy = torch.rand(n_gt, 2, device="cuda") * (side - 64)
+            wh = torch.rand(n_gt, 2, device="cuda") * 56 + 4
+            gi = InstanceData()
+            gi.bboxes = torch.cat([xy, xy + wh], 1)
+            gi.labels = torch.randint(0, num_classes, (n_gt,), device="cuda")
+            s.gt_instances = gi
+            s.ignored_instances = InstanceData(bboxes=torch.zeros(0, 4, device="cuda"),
+                                               labels=torch.zeros(0, dtype=torch.long, device="cuda"))
+            out.append(s)
+        return out
+
+    def trial(bs):
+        imgs = torch.randn(bs, 3, side, side, device="cuda")
+        data = samples(bs)
+        torch.cuda.reset_peak_memory_stats()
+        for _ in range(2):  # 2nd step includes optimizer state
+            with torch.autocast("cuda", dtype=torch.float16):
+                losses = model(imgs, data, mode="loss")
+            loss = 0
+            for k, v in losses.items():
+                if "loss" in k:
+                    loss = loss + (sum(x.sum() for x in v) if isinstance(v, (list, tuple)) else v.sum())
+            opt.zero_grad(set_to_none=True)
+            scaler.scale(loss).backward()
+            scaler.step(opt)
+            scaler.update()
+        torch.cuda.synchronize()
+        return torch.cuda.max_memory_reserved()
+
+    trials, best, bs = [], 0, 1
+    while bs <= max_bs:
+        try:
+            peak = trial(bs)
+            ok = peak <= budget
+            trials.append([bs, round(peak / 2**30, 2), ok])
+            print(f"[probe] batch {bs:>3}: peak {peak / 2**30:6.1f} GiB {'ok' if ok else 'over budget'}", flush=True)
+            if not ok:
+                break
+            best = bs
+        except torch.cuda.OutOfMemoryError:
+            trials.append([bs, None, False])
+            print(f"[probe] batch {bs:>3}: out of memory", flush=True)
+            break
+        finally:
+            opt.zero_grad(set_to_none=True)
+            torch.cuda.empty_cache()
+        bs *= 2
+    print(f"[probe] chosen batch {best}/GPU", flush=True)
+    with open(out_json, "w") as f:
+        json.dump({"batch_size": best, "trials": trials}, f)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Step 8: training + supervision
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1333,11 +1511,7 @@ class Monitor:
 def launch_training(args, state, notifier):
     cfg_path = os.path.join(REPO, args.config)
     ds = DATASETS[args.dataset]
-    bs = args.batch_size
-    if bs is None:
-        # Defaults were tuned on 48 GB cards; use the extra memory of 80 GB+ GPUs (A100/H100/H200).
-        vram = state.get("vram_gb", 48)
-        bs = ds["batch_size"] * (4 if vram >= 160 else 2 if vram >= 80 else 1)
+    bs = args.batch_size  # manual override; otherwise measured (or default) after the GPUs are picked
     cpus = cpu_budget()
 
     attempt, max_attempts = 0, args.max_retries + 1
@@ -1355,6 +1529,12 @@ def launch_training(args, state, notifier):
         gpus = state["gpus"]
         ngpu = len(gpus)
         if attempt == 1:
+            if bs is None and args.auto_batch and not args.dry_run:
+                bs = auto_batch_size(args, state, gpus, ngpu)
+            if bs is None:
+                # Defaults were tuned on 48 GB cards; use the extra memory of 80 GB+ GPUs (A100/H100/H200).
+                vram = state.get("vram_gb", 48)
+                bs = ds["batch_size"] * (4 if vram >= 160 else 2 if vram >= 80 else 1)
             accum = max(1, -(-args.effective_batch // (bs * ngpu)))
             workers = args.workers if args.workers is not None else max(2, min(10, cpus // ngpu - 1))
             shm = state.get("shm_bytes", 0)
@@ -1461,6 +1641,7 @@ def launch_training(args, state, notifier):
                         mon.tail[-1] if mon.tail else "no output")
         if attempt < max_attempts and (mon.oom or rc == 88) and bs > 1:
             bs = max(1, bs // 2)
+            remember_oom_batch(args, state, bs)
             accum = max(1, -(-args.effective_batch // (bs * ngpu)))
             reason = f"out of GPU memory; retrying with batch {bs}/GPU x accum {accum} (same effective batch)"
         elif attempt < max_attempts and mon.worker_crash and workers > 0:
@@ -1508,7 +1689,13 @@ def parse_args(argv=None):
     t.add_argument("--config", default=None, help="override the dataset's default config")
     t.add_argument("--work-dir", default=None)
     t.add_argument("--batch-size", type=int, default=None,
-                   help="images per GPU per step (default: 8 VisDrone / 4 DOTA, doubled on 80 GB+ GPUs)")
+                   help="images per GPU per step; skips the automatic measurement")
+    t.add_argument("--no-auto-batch", dest="auto_batch", action="store_false",
+                   help="don't measure the batch size; use 8 (VisDrone) / 4 (DOTA), doubled on 80 GB+ GPUs")
+    t.add_argument("--batch-margin", type=float, default=0.15, help="GPU memory kept free by the batch probe")
+    t.add_argument("--max-batch", type=int, default=None,
+                   help="upper limit for the measured batch per GPU (default: effective batch / GPUs)")
+    t.add_argument("--reprobe-batch", action="store_true", help="ignore the cached batch measurement")
     t.add_argument("--effective-batch", type=int, default=EFFECTIVE_BATCH,
                    help="batch x GPUs x grad-accumulation; 64 matches the reported runs")
     t.add_argument("--workers", type=int, default=None, help="DataLoader workers per GPU (default: from CPU count)")
@@ -1585,6 +1772,9 @@ def go_background():
 def main(argv=None):
     if len(sys.argv) > 1 and sys.argv[1] == "_convert":
         convert_visdrone_to_coco(*sys.argv[2:5])
+        return 0
+    if len(sys.argv) > 1 and sys.argv[1] == "_probe_batch":
+        probe_batch(*sys.argv[2:8])
         return 0
     if len(sys.argv) > 1 and sys.argv[1] == "_split_dota":
         split_dota(*sys.argv[2:9])
