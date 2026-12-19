@@ -62,6 +62,7 @@ import urllib.request
 import zipfile
 
 REPO = os.path.dirname(os.path.abspath(__file__))
+ROOT = REPO  # where venv / datasets / caches / work_dirs / logs go; --data-root moves it
 DATASETS = {
     "visdrone": dict(
         label="VisDrone",
@@ -106,9 +107,10 @@ VISDRONE_CLASSES = ["pedestrian", "people", "bicycle", "car", "van", "truck",
                     "tricycle", "awning-tricycle", "bus", "motor"]
 
 def keep_everything_in_repo():
-    """Point every cache / temp location we know of at <repo>/.cache so nothing is
-    written to ~ or /tmp. Child processes (pip, torchrun, nvcc, ninja) inherit it."""
-    cache = os.path.join(REPO, ".cache")
+    """Point every cache / temp location we know of at <root>/.cache so nothing is
+    written to ~ or /tmp. Child processes (pip, torchrun, nvcc, ninja, conda) inherit it.
+    <root> is the repo folder unless --data-root is given."""
+    cache = os.path.join(ROOT, ".cache")
     dirs = {
         "XDG_CACHE_HOME": cache,                                  # generic ~/.cache users
         "XDG_CONFIG_HOME": os.path.join(cache, "config"),
@@ -123,6 +125,7 @@ def keep_everything_in_repo():
         "NUMBA_CACHE_DIR": os.path.join(cache, "numba"),
         "UV_CACHE_DIR": os.path.join(cache, "uv"),
         "UV_PYTHON_INSTALL_DIR": os.path.join(cache, "uv-python"),
+        "CONDA_PKGS_DIRS": os.path.join(cache, "conda-pkgs"),
         "TMPDIR": os.path.join(cache, "tmp"),                     # pip builds, DDP batch-size sync files
         "TEMP": os.path.join(cache, "tmp"),
         "TMP": os.path.join(cache, "tmp"),
@@ -337,8 +340,16 @@ def preflight(args, state):
         log("WARNING: some GPUs are older than Volta (sm_70); the Mamba kernel is only built for "
             "sm_70/80/90 so those GPUs will be skipped by the kernel build.")
 
+    state["vram_gb"] = min(float(g["memory.total"]) for g in gpus) / 1024
     if args.num_gpus > len(gpus):
-        raise LaunchError(f"--num-gpus {args.num_gpus} but the server only has {len(gpus)} GPUs.")
+        if args.allow_fewer_gpus:
+            log(f"WARNING: --num-gpus {args.num_gpus} but only {len(gpus)} GPU(s) exist; "
+                f"continuing with {len(gpus)} (--allow-fewer-gpus).")
+            args.num_gpus = len(gpus)
+        else:
+            raise LaunchError(
+                f"--num-gpus {args.num_gpus} but this machine only has {len(gpus)} GPU(s).\n"
+                f"Re-run with --num-gpus {len(gpus)}, or add --allow-fewer-gpus to use whatever is available.")
 
     # CUDA flavour for the PyTorch wheels: must match nvcc's major version so the
     # selective_scan kernel can be compiled against it.
@@ -370,23 +381,74 @@ def preflight(args, state):
     state["cu"] = cu
     state["nvcc"] = nvcc
     if not nvcc:
-        log("WARNING: no CUDA toolkit (nvcc) found. The fast selective_scan kernel cannot be compiled "
-            "unless a working one is already installed in the venv.")
+        log("No CUDA toolkit (nvcc) on this machine. The launcher will install one with conda for the "
+            "Mamba kernel if needed (--no-cuda-install to skip), otherwise it uses the slower PyTorch scan.")
 
-    free_gb = shutil.disk_usage(REPO).free / 1e9
-    log(f"Free disk next to the repo: {free_gb:.0f} GB")
+    os.makedirs(ROOT, exist_ok=True)
+    free_gb = shutil.disk_usage(ROOT).free / 1e9
+    log(f"Storage root: {ROOT} ({free_gb:.0f} GB free)")
     need = DATASETS[args.dataset]["disk_gb"]
     if free_gb < need and not os.path.exists(os.path.join(REPO, DATASETS[args.dataset]["coco_root"])):
-        raise LaunchError(f"Only {free_gb:.1f} GB free. {DATASETS[args.dataset]['label']} needs ~{need} GB "
-                          f"(venv ~7 GB, dataset, tiles, checkpoints).")
+        raise LaunchError(disk_space_help(free_gb, need, args))
 
     for tool in ("gcc", "g++"):
         if not shutil.which(tool):
-            log(f"WARNING: {tool} not found; compiling the CUDA kernel will fail.")
+            log(f"Note: {tool} not found; a compiler will be installed with the CUDA toolkit if needed.")
+
+    try:
+        shm = shutil.disk_usage("/dev/shm").total
+    except OSError:
+        shm = 0
+    state["shm_bytes"] = shm
+    if shm < 2 * 1024 ** 3:
+        log(f"WARNING: /dev/shm is only {shm / 1024 ** 2:.0f} MB. PyTorch DataLoader workers pass batches "
+            f"through it, so the number of workers will be limited (possibly to 0, i.e. slower data loading). "
+            f"Ask the admin to give the container a bigger /dev/shm (docker --shm-size=16g, or a Kubernetes "
+            f"emptyDir with medium: Memory mounted at /dev/shm).")
 
     for p in ["configs", "mmdet", "tools/train.py", "selective_scan", args.config]:
         if not os.path.exists(os.path.join(REPO, p)):
             raise LaunchError(f"Missing {p} — run launch_train.py from the UAVDet repo root.")
+
+
+def disk_space_help(free_gb, need, args):
+    """Explain the problem and list mounted disks that would work, with a ready command."""
+    good = []
+    seen, seen_dev = set(), set()
+    try:
+        with open("/proc/mounts") as f:
+            mounts = [line.split()[1].replace("\\040", " ") for line in f]
+    except OSError:
+        mounts = []
+    for m in mounts + [os.path.expanduser("~")]:
+        if m in seen or m.startswith(("/proc", "/sys", "/dev", "/run", "/boot", "/snap", "/etc", "/usr")):
+            continue
+        seen.add(m)
+        if not os.path.isdir(m) or not os.access(m, os.W_OK):
+            continue
+        try:
+            free = shutil.disk_usage(m).free / 1e9
+            dev = os.stat(m).st_dev
+        except OSError:
+            continue
+        if dev in seen_dev:
+            continue  # same filesystem already listed
+        seen_dev.add(dev)
+        if free >= need and free > free_gb + 1:
+            good.append((free, m))
+    good.sort(reverse=True)
+    msg = (f"Only {free_gb:.1f} GB free at {ROOT}. {DATASETS[args.dataset]['label']} needs ~{need} GB "
+           f"(venv ~7 GB, CUDA toolkit ~3 GB, dataset, tiles, checkpoints).")
+    if good:
+        argv = [a for a in sys.argv[1:] if not a.startswith("--data-root")]
+        target = os.path.join(good[0][1], "UAVDet-data")
+        msg += ("\nWritable disks with enough space:\n" +
+                "\n".join(f"    {m}  ({free:.0f} GB free)" for free, m in good[:5]) +
+                f"\nRe-run with everything stored there (the code stays where it is):\n"
+                f"    python3 launch_train.py {' '.join(argv)} --data-root {target}")
+    else:
+        msg += "\nNo other writable disk with enough space was found; free up space or pass --data-root."
+    return msg
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -437,10 +499,15 @@ def pick_gpus(args):
             chosen = sorted(s["index"] for s in free[:args.num_gpus])
             log("GPU status:\n" + table)
             return chosen, table
+        if time.time() >= deadline and args.allow_fewer_gpus and free:
+            chosen = sorted(s["index"] for s in free)
+            log(f"WARNING: only {len(free)} free GPU(s); using {chosen} (--allow-fewer-gpus).\n" + table)
+            args.num_gpus = len(chosen)
+            return chosen, table
         if time.time() >= deadline:
             raise LaunchError(
                 f"Only {len(free)} free GPU(s), need {args.num_gpus}.\n{table}\n"
-                f"Use --wait-for-gpus MINUTES to wait, lower --num-gpus, or relax "
+                f"Use --wait-for-gpus MINUTES to wait, lower --num-gpus, add --allow-fewer-gpus, or relax "
                 f"--max-mem-used / --max-util.")
         if not announced_wait:
             log(f"Only {len(free)} free GPU(s); waiting up to {args.wait_for_gpus} min for {args.num_gpus}...\n"
@@ -508,7 +575,7 @@ def setup_venv(args, state):
         cands.append(os.path.abspath(os.path.expanduser(args.venv)))
     else:
         # Only virtualenvs inside the repo, so everything stays in this folder.
-        cands += [os.path.join(REPO, ".venv"), os.path.join(REPO, "venv")]
+        cands += [os.path.join(ROOT, ".venv")] + ([os.path.join(REPO, ".venv")] if ROOT == REPO else [])
     for c in cands:
         py = venv_python(c)
         if os.path.exists(py):
@@ -517,13 +584,13 @@ def setup_venv(args, state):
                 log(f"Reusing working virtualenv {c} (torch {info['torch']}, mmcv {info['mmcv']}).")
                 state["venv"] = c
                 return
-            if c == (os.path.abspath(os.path.expanduser(args.venv)) if args.venv else os.path.join(REPO, ".venv")):
+            if c == (os.path.abspath(os.path.expanduser(args.venv)) if args.venv else os.path.join(ROOT, ".venv")):
                 log(f"Virtualenv {c} exists but is incomplete; will finish installing into it.")
                 state["venv"] = c
                 return
             log(f"Skipping {c}: torch/mmcv/CUDA not usable there.")
 
-    target = os.path.abspath(os.path.expanduser(args.venv)) if args.venv else os.path.join(REPO, ".venv")
+    target = os.path.abspath(os.path.expanduser(args.venv)) if args.venv else os.path.join(ROOT, ".venv")
     pys = python_candidates()
     if pys:
         py, v = pys[0]
@@ -559,9 +626,19 @@ def build_env(state):
     env.pop("PYTHONHOME", None)
     nvcc = state.get("nvcc")
     if nvcc:
-        env["CUDA_HOME"] = nvcc["home"]
-        env["PATH"] = os.path.join(nvcc["home"], "bin") + os.pathsep + env["PATH"]
-        env["LD_LIBRARY_PATH"] = os.path.join(nvcc["home"], "lib64") + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+        home = nvcc["home"]
+        env["CUDA_HOME"] = home
+        env["PATH"] = os.path.join(home, "bin") + os.pathsep + env["PATH"]
+        libs = [os.path.join(home, d) for d in ("lib64", "lib", "targets/x86_64-linux/lib") if os.path.isdir(os.path.join(home, d))]
+        incs = [os.path.join(home, d) for d in ("include", "targets/x86_64-linux/include") if os.path.isdir(os.path.join(home, d))]
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(libs + [env.get("LD_LIBRARY_PATH", "")])
+        env["LIBRARY_PATH"] = os.pathsep.join(libs + [env.get("LIBRARY_PATH", "")])
+        env["CPATH"] = os.pathsep.join(incs + [env.get("CPATH", "")])
+        if nvcc.get("allow_unsupported_gcc"):
+            env["NVCC_APPEND_FLAGS"] = (env.get("NVCC_APPEND_FLAGS", "") + " -allow-unsupported-compiler").strip()
+    if state.get("cc"):
+        env["CC"], env["CXX"] = state["cc"], state["cxx"]
+        env["LDSHARED"] = f"{state['cc']} -pthread -shared"
     env["MAX_JOBS"] = str(min(cpu_budget(), 16))
     env["PYTHONPATH"] = REPO + os.pathsep + env.get("PYTHONPATH", "")
     return env
@@ -604,6 +681,7 @@ def install_deps(args, state):
         if not (ok and info.get("mmcv_ops")):
             log("No prebuilt mmcv wheel available; building mmcv with CUDA ops from source "
                 "(one-time, 10-30 min)...")
+            ensure_cuda_toolkit(args, state, info.get("torch_cuda"))
             env2 = build_env(state)
             env2.update({"MMCV_WITH_OPS": "1", "FORCE_CUDA": "1"})
             run([py, "-m", "pip", "install", "--no-build-isolation", f"mmcv=={MMCV_VERSION}"],
@@ -630,6 +708,77 @@ def install_deps(args, state):
     state["mmcv_ops"] = bool(info.get("mmcv_ops"))
 
 
+CONDA_CUDA_LABEL = {"12.1": "12.1.1", "11.8": "11.8.0"}
+# Enough of the toolkit to build torch CUDA extensions (ATen/cuda headers need cuBLAS/cuSPARSE/cuSOLVER).
+CONDA_CUDA_PKGS = ["cuda-nvcc", "cuda-cudart-dev", "cuda-cccl", "cuda-nvrtc-dev", "cuda-nvtx",
+                   "libcublas-dev", "libcusparse-dev", "libcusolver-dev", "libcurand-dev"]
+
+
+def gcc_major():
+    if not shutil.which("gcc"):
+        return None
+    res = run(["gcc", "-dumpversion"], capture=True, check=False)
+    v = parse_version(res.stdout + ".0")
+    return v[0] if v else None
+
+
+def ensure_cuda_toolkit(args, state, torch_cuda):
+    """Make sure an nvcc matching torch's CUDA version is available. If the machine has none,
+    install one (plus a compiler if needed) with conda into <root>/.cache/cuda-<ver>."""
+    ver = ".".join(str(torch_cuda or "").split(".")[:2])
+    if not ver:
+        return False
+    major = int(ver.split(".")[0])
+    nvcc = state.get("nvcc")
+    if not (nvcc and nvcc["version"][0] == major):
+        alt = nvcc_candidates_for(major)
+        nvcc = alt[0] if alt else None
+    prefix = os.path.join(ROOT, ".cache", f"cuda-{ver}")
+    if not nvcc and os.path.exists(os.path.join(prefix, "bin", "nvcc")):
+        nvcc = {"path": os.path.join(prefix, "bin", "nvcc"), "home": prefix,
+                "version": tuple(int(x) for x in ver.split("."))}
+        cc = glob.glob(os.path.join(prefix, "bin", "x86_64-conda*-linux-gnu-gcc"))
+        if cc:
+            state["cc"], state["cxx"] = cc[0], cc[0][:-3] + "g++"
+    if not nvcc:
+        if args.no_cuda_install:
+            log("No matching CUDA toolkit and --no-cuda-install given.")
+            return False
+        conda = shutil.which("mamba") or shutil.which("conda") or os.environ.get("CONDA_EXE")
+        if not conda or ver not in CONDA_CUDA_LABEL:
+            log(f"No CUDA {ver} toolkit found and no conda available to install one.")
+            return False
+        need_cc = not (shutil.which("gcc") and shutil.which("g++"))
+        pkgs = list(CONDA_CUDA_PKGS)
+        if need_cc:
+            pkgs += ["conda-forge::gcc_linux-64=11", "conda-forge::gxx_linux-64=11"]
+        log(f"Installing the CUDA {ver} toolkit{' and gcc 11' if need_cc else ''} with conda into {prefix} "
+            f"(one-time, ~3 GB, a few minutes)...")
+        res = run([conda, "create", "-y", "-q", "-p", prefix, "--override-channels",
+                   "-c", f"nvidia/label/cuda-{CONDA_CUDA_LABEL[ver]}", "-c", "conda-forge"] + pkgs,
+                  check=False, capture=True, timeout=3600)
+        if res.returncode != 0 or not os.path.exists(os.path.join(prefix, "bin", "nvcc")):
+            log("conda could not install the CUDA toolkit:\n" +
+                "\n".join((res.stdout + res.stderr).strip().splitlines()[-15:]))
+            return False
+        # torch's extension builder looks for CUDA_HOME/lib64
+        if not os.path.exists(os.path.join(prefix, "lib64")):
+            os.symlink(os.path.join(prefix, "lib"), os.path.join(prefix, "lib64"))
+        nvcc = {"path": os.path.join(prefix, "bin", "nvcc"), "home": prefix,
+                "version": tuple(int(x) for x in ver.split("."))}
+        if need_cc:
+            cc = glob.glob(os.path.join(prefix, "bin", "x86_64-conda*-linux-gnu-gcc"))
+            if cc:
+                state["cc"], state["cxx"] = cc[0], cc[0][:-3] + "g++"
+    # nvcc 12.1 supports gcc <= 12, nvcc 11.8 gcc <= 11
+    g = None if state.get("cc") else gcc_major()
+    if g and g > (12 if major >= 12 else 11):
+        nvcc["allow_unsupported_gcc"] = True
+    state["nvcc"] = nvcc
+    log(f"Using nvcc {nvcc['version'][0]}.{nvcc['version'][1]} from {nvcc['home']}")
+    return True
+
+
 def build_scan_kernel(args, state):
     py = venv_python(state["venv"])
     env = build_env(state)
@@ -639,15 +788,8 @@ def build_scan_kernel(args, state):
         state["scan_kernel"] = True
         return
     torch_cuda_major = int(str(info.get("torch_cuda") or "0").split(".")[0])
-    nvcc = state.get("nvcc")
-    if nvcc and nvcc["version"][0] != torch_cuda_major:
-        alt = nvcc_candidates_for(torch_cuda_major)
-        if alt:
-            state["nvcc"] = nvcc = alt[0]
-            env = build_env(state)
-        else:
-            nvcc = None
-            log(f"No CUDA {torch_cuda_major}.x toolkit found to match torch's CUDA {info.get('torch_cuda')}.")
+    nvcc = state.get("nvcc") if ensure_cuda_toolkit(args, state, info.get("torch_cuda")) else None
+    env = build_env(state)
     if nvcc:
         log(f"Compiling selective_scan with {nvcc['path']} (one-time, ~5-15 min)...")
         res = run([py, "-m", "pip", "install", "--no-build-isolation", "-v", "."],
@@ -658,13 +800,13 @@ def build_scan_kernel(args, state):
         info = probe_env(py, env)
     state["scan_kernel"] = bool(info.get("scan_kernel"))
     if not state["scan_kernel"]:
-        msg = ("The selective_scan CUDA kernel is not available, so the Mamba blocks would run the "
-               "pure-PyTorch reference scan, which is many times slower. Fix: install a CUDA "
-               f"{torch_cuda_major}.x toolkit (nvcc) and re-run, or set CUDA_HOME to it.")
-        if args.allow_scan_fallback:
-            log("WARNING: " + msg + " Continuing because --allow-scan-fallback was given.")
-        else:
-            raise LaunchError(msg + " To train anyway (slow), add --allow-scan-fallback.")
+        msg = ("The selective_scan CUDA kernel could not be built, so the Mamba blocks will use the "
+               "pure-PyTorch reference scan. Training works but is several times slower. To fix: make "
+               f"a CUDA {torch_cuda_major}.x toolkit available (or conda, so the launcher can install one) "
+               f"and re-run.")
+        if args.require_scan_kernel:
+            raise LaunchError(msg + " (Stopping because --require-scan-kernel was given.)")
+        log("WARNING: " + msg)
 
 
 def run_unit_tests(args, state):
@@ -1141,11 +1283,13 @@ class Monitor:
 
 def launch_training(args, state, notifier):
     cfg_path = os.path.join(REPO, args.config)
-    ngpu = args.num_gpus
+    ds = DATASETS[args.dataset]
     bs = args.batch_size
-    accum = max(1, -(-args.effective_batch // (bs * ngpu)))
+    if bs is None:
+        # Defaults were tuned on 48 GB cards; use the extra memory of 80 GB+ GPUs (A100/H100/H200).
+        vram = state.get("vram_gb", 48)
+        bs = ds["batch_size"] * (4 if vram >= 160 else 2 if vram >= 80 else 1)
     cpus = cpu_budget()
-    workers = args.workers if args.workers is not None else max(2, min(10, cpus // ngpu - 1))
 
     attempt, max_attempts = 0, args.max_retries + 1
     resume = args.resume
@@ -1160,6 +1304,17 @@ def launch_training(args, state, notifier):
             gpus, gpu_table = pick_gpus(args)
             state["gpus"] = gpus
         gpus = state["gpus"]
+        ngpu = len(gpus)
+        if attempt == 1:
+            accum = max(1, -(-args.effective_batch // (bs * ngpu)))
+            workers = args.workers if args.workers is not None else max(2, min(10, cpus // ngpu - 1))
+            shm = state.get("shm_bytes", 0)
+            if args.workers is None and 0 < shm < 2 * 1024 ** 3:
+                # Each worker keeps ~prefetch_factor batches of uint8 images in /dev/shm.
+                side = 1024 if args.dataset == "dota1.0" else 640
+                per_worker = 2 * bs * side * side * 3 * 1.5
+                workers = max(0, min(workers, int(shm * 0.5 // (per_worker * ngpu))))
+                log(f"/dev/shm is {shm / 1024 ** 2:.0f} MB -> {workers} DataLoader worker(s) per GPU.")
         cfg_opts = [
             f"train_dataloader.batch_size={bs}",
             f"val_dataloader.batch_size={bs}",
@@ -1172,6 +1327,8 @@ def launch_training(args, state, notifier):
         ]
         if workers == 0:
             cfg_opts.append("train_dataloader.prefetch_factor=None")
+        else:
+            cfg_opts.append("train_dataloader.prefetch_factor=2")
         if args.epochs:
             cfg_opts.append(f"train_cfg.max_epochs={args.epochs}")
         if args.val_interval:
@@ -1183,6 +1340,7 @@ def launch_training(args, state, notifier):
             work_dir = args.work_dir
 
         env = build_env(state)
+        env["NCCL_SHM_DISABLE"] = env.get("NCCL_SHM_DISABLE", "1" if state.get("shm_bytes", 1 << 40) < (1 << 30) else "0")
         env.update({
             "CUDA_DEVICE_ORDER": "PCI_BUS_ID",  # make CUDA ids match nvidia-smi ids
             "CUDA_VISIBLE_DEVICES": ",".join(map(str, gpus)),
@@ -1210,7 +1368,7 @@ def launch_training(args, state, notifier):
         summary = (f"{DATASETS[args.dataset]['label']}, {args.config}. GPUs {','.join(map(str, gpus))} ({state['gpu_names'].get(str(gpus[0]), 'GPU')}), "
                    f"batch {bs}/GPU x {ngpu} x accum {accum} = {bs * ngpu * accum}, "
                    f"{workers} workers/GPU, {max_epochs or '?'} epochs, "
-                   f"Mamba kernel {'CUDA' if state.get('scan_kernel') else 'FALLBACK (slow)'}"
+                   f"Mamba kernel {'CUDA' if state.get('scan_kernel') else 'PyTorch fallback (slower)'}"
                    f"{'' if state.get('mmcv_ops', True) else ', mmcv-lite'}"
                    f"{', resuming' if resume else ''}. Work dir: {work_dir}")
         log("Launching:\n  " + " ".join(cmd) + "\n  " + summary)
@@ -1290,6 +1448,8 @@ def parse_args(argv=None):
     g.add_argument("--max-mem-used", type=int, default=1500,
                    help="a GPU counts as free if it uses at most this many MiB")
     g.add_argument("--max-util", type=int, default=10, help="...and at most this %% utilisation")
+    g.add_argument("--allow-fewer-gpus", action="store_true",
+                   help="if fewer GPUs exist or are free than --num-gpus, train on the ones available")
     g.add_argument("--wait-for-gpus", type=float, default=0,
                    help="minutes to wait for enough free GPUs before giving up")
 
@@ -1299,7 +1459,7 @@ def parse_args(argv=None):
     t.add_argument("--config", default=None, help="override the dataset's default config")
     t.add_argument("--work-dir", default=None)
     t.add_argument("--batch-size", type=int, default=None,
-                   help="images per GPU per step (default: 8 for VisDrone, 4 for DOTA at 1024 px)")
+                   help="images per GPU per step (default: 8 VisDrone / 4 DOTA, doubled on 80 GB+ GPUs)")
     t.add_argument("--effective-batch", type=int, default=EFFECTIVE_BATCH,
                    help="batch x GPUs x grad-accumulation; 64 matches the reported runs")
     t.add_argument("--workers", type=int, default=None, help="DataLoader workers per GPU (default: from CPU count)")
@@ -1322,8 +1482,14 @@ def parse_args(argv=None):
     s.add_argument("--keep-zips", action="store_true")
     s.add_argument("--rebuild-annotations", action="store_true")
     s.add_argument("--skip-tests", action="store_true", help="skip the V1 unit tests")
-    s.add_argument("--allow-scan-fallback", action="store_true",
-                   help="train even if the selective_scan CUDA kernel can't be built (much slower)")
+    s.add_argument("--data-root", default=None,
+                   help="put the venv, datasets, caches, work_dirs and logs here instead of the repo folder "
+                        "(e.g. a bigger disk)")
+    s.add_argument("--no-cuda-install", action="store_true",
+                   help="don't install a CUDA toolkit with conda when nvcc is missing")
+    s.add_argument("--require-scan-kernel", action="store_true",
+                   help="stop instead of using the slower PyTorch scan when the CUDA kernel can't be built")
+    s.add_argument("--allow-scan-fallback", action="store_true", help=argparse.SUPPRESS)  # now the default
     s.add_argument("--setup-only", action="store_true", help="do everything except start training")
     s.add_argument("--dry-run", action="store_true",
                    help="only run the checks and GPU selection and print the launch command")
@@ -1339,18 +1505,23 @@ def parse_args(argv=None):
     p.add_argument("--background", action="store_true",
                    help="detach from the terminal (safe to log out); output goes to logs/launch_*.log")
     args = p.parse_args(argv)
+    global ROOT
+    if args.data_root:
+        ROOT = os.path.abspath(os.path.expanduser(args.data_root))
+        if not args.work_dir:
+            cfg_name = os.path.splitext(os.path.basename(args.config or DATASETS[args.dataset]["config"]))[0]
+            args.work_dir = os.path.join(ROOT, "work_dirs", cfg_name)
     ds = DATASETS[args.dataset]
     args.config = args.config or ds["config"]
     args.data_dir = args.data_dir or ds["data_dir"]
     if not os.path.isabs(os.path.expanduser(args.data_dir)):
-        args.data_dir = os.path.join(REPO, args.data_dir)
-    args.batch_size = args.batch_size or ds["batch_size"]
+        args.data_dir = os.path.join(ROOT, args.data_dir)
     return args
 
 
 def go_background():
-    os.makedirs(os.path.join(REPO, "logs"), exist_ok=True)
-    logfile = os.path.join(REPO, "logs", f"launch_{time.strftime('%Y%m%d_%H%M%S')}.log")
+    os.makedirs(os.path.join(ROOT, "logs"), exist_ok=True)
+    logfile = os.path.join(ROOT, "logs", f"launch_{time.strftime('%Y%m%d_%H%M%S')}.log")
     argv = [a for a in sys.argv[1:] if a != "--background"]
     with open(logfile, "ab") as f:
         proc = subprocess.Popen([sys.executable, os.path.abspath(__file__)] + argv, cwd=REPO,
@@ -1363,7 +1534,6 @@ def go_background():
 
 
 def main(argv=None):
-    keep_everything_in_repo()
     if len(sys.argv) > 1 and sys.argv[1] == "_convert":
         convert_visdrone_to_coco(*sys.argv[2:5])
         return 0
@@ -1371,6 +1541,7 @@ def main(argv=None):
         split_dota(*sys.argv[2:9])
         return 0
     args = parse_args(argv)
+    keep_everything_in_repo()  # after parse_args: --data-root decides where
     if args.background:
         return go_background()
 

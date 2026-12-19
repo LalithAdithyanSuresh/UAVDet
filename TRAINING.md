@@ -28,12 +28,21 @@ The launcher writes nothing to your home directory or `/tmp`:
 | Background-mode logs | `logs/` |
 
 All of these are in `.gitignore`. To wipe everything, delete those folders.
+
+If the repo's disk is too small, put all of it on another disk while the code
+stays where it is (the launcher prints the disks that have room when it stops
+for lack of space):
+
+```bash
+python3 launch_train.py --dataset dota1.0 --num-gpus 1 --data-root /home/jovyan/work/UAVDet-data
+```
 (DataLoader workers still use `/dev/shm`, which is shared memory in RAM, not disk.)
 
 ## What it decides for you
 
 | Thing | Default | Change with |
 |---|---|---|
+| Too few GPUs | stops and says how many exist | `--allow-fewer-gpus` trains on whatever is free |
 | GPUs | the N least-busy GPUs with no processes, ≤1500 MiB used, ≤10 % util | `--num-gpus`, `--gpus 1,3,5,7`, `--max-mem-used`, `--max-util`, `--wait-for-gpus 60` |
 | Batch | 8 per GPU (VisDrone) or 4 per GPU (DOTA, 1024 px), gradient accumulation chosen so the effective batch stays 64 (same as the reported results) | `--batch-size`, `--effective-batch` |
 | DataLoader workers | from the CPU count (2–10 per GPU) | `--workers` |
@@ -83,9 +92,17 @@ Same model, optimizer, LR schedule, augmentation and effective batch as
   server don't clash on ports; `CUDA_DEVICE_ORDER=PCI_BUS_ID` so GPU ids match
   `nvidia-smi`
 
-The launcher stops if the `selective_scan` CUDA kernel can't be compiled,
-because the PyTorch fallback is many times slower. `--allow-scan-fallback`
-overrides that.
+The Mamba `selective_scan` CUDA kernel needs a CUDA toolkit (nvcc) matching
+PyTorch's CUDA version. If the machine has none, the launcher installs one with
+conda into `.cache/cuda-12.1/` (plus gcc 11 if there is no compiler). If that is
+not possible it continues with the slower PyTorch scan and says so in the start
+notification. `--require-scan-kernel` stops instead; `--no-cuda-install` skips
+the conda install.
+
+Batch size doubles on 80 GB+ GPUs (A100/H100/H200), keeping the effective
+batch at 64. If `/dev/shm` is small (many containers default to 64 MB),
+DataLoader workers are reduced, possibly to 0, which slows data loading. Ask the
+admin for a larger `/dev/shm` (e.g. 16 GB).
 
 ## DOTA v1.0 details
 
