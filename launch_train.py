@@ -66,7 +66,7 @@ DATASETS = {
     "visdrone": dict(
         label="VisDrone",
         config="configs/uavdet/uavdet_fast_multigpu_visdrone.py",
-        data_dir="~/datasets/VisDrone",
+        data_dir="datasets/VisDrone",
         coco_root="data/coco",
         splits={"train": ("train2017", "annotations/instances_train2017.json"),
                 "val": ("val2017", "annotations/instances_val2017.json")},
@@ -75,7 +75,7 @@ DATASETS = {
     "dota1.0": dict(
         label="DOTA",
         config="configs/uavdet/uavdet_fast_multigpu_dota.py",
-        data_dir="~/datasets/DOTAv1",
+        data_dir="datasets/DOTAv1",
         coco_root="data/dota1.0",
         splits={"train": ("train", "annotations/instances_train.json"),
                 "val": ("val", "annotations/instances_val.json")},
@@ -104,6 +104,37 @@ DOTA_CLASSES = ["plane", "ship", "storage-tank", "baseball-diamond", "tennis-cou
                 "roundabout", "soccer-ball-field", "swimming-pool"]
 VISDRONE_CLASSES = ["pedestrian", "people", "bicycle", "car", "van", "truck",
                     "tricycle", "awning-tricycle", "bus", "motor"]
+
+def keep_everything_in_repo():
+    """Point every cache / temp location we know of at <repo>/.cache so nothing is
+    written to ~ or /tmp. Child processes (pip, torchrun, nvcc, ninja) inherit it."""
+    cache = os.path.join(REPO, ".cache")
+    dirs = {
+        "XDG_CACHE_HOME": cache,                                  # generic ~/.cache users
+        "XDG_CONFIG_HOME": os.path.join(cache, "config"),
+        "XDG_DATA_HOME": os.path.join(cache, "share"),
+        "PIP_CACHE_DIR": os.path.join(cache, "pip"),
+        "TORCH_HOME": os.path.join(cache, "torch"),               # torch hub / pretrained weights
+        "TORCH_EXTENSIONS_DIR": os.path.join(cache, "torch_extensions"),
+        "HF_HOME": os.path.join(cache, "huggingface"),            # timm pretrained weights
+        "MPLCONFIGDIR": os.path.join(cache, "matplotlib"),
+        "CUDA_CACHE_PATH": os.path.join(cache, "nv_compute"),     # instead of ~/.nv
+        "TRITON_CACHE_DIR": os.path.join(cache, "triton"),
+        "NUMBA_CACHE_DIR": os.path.join(cache, "numba"),
+        "UV_CACHE_DIR": os.path.join(cache, "uv"),
+        "UV_PYTHON_INSTALL_DIR": os.path.join(cache, "uv-python"),
+        "TMPDIR": os.path.join(cache, "tmp"),                     # pip builds, DDP batch-size sync files
+        "TEMP": os.path.join(cache, "tmp"),
+        "TMP": os.path.join(cache, "tmp"),
+    }
+    for k, v in dirs.items():
+        os.makedirs(v, exist_ok=True)
+        os.environ[k] = v
+    os.environ["PYTHONUSERBASE"] = os.path.join(cache, "pyuser")  # no ~/.local installs
+    os.environ["PIP_USER"] = "0"
+    import tempfile
+    tempfile.tempdir = dirs["TMPDIR"]
+
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(line_buffering=True)
@@ -476,10 +507,8 @@ def setup_venv(args, state):
     if args.venv:
         cands.append(os.path.abspath(os.path.expanduser(args.venv)))
     else:
-        if os.environ.get("VIRTUAL_ENV"):
-            cands.append(os.environ["VIRTUAL_ENV"])
-        cands += [os.path.join(REPO, ".venv"), os.path.join(REPO, "venv"),
-                  os.path.abspath(os.path.join(REPO, "..", "venv"))]
+        # Only virtualenvs inside the repo, so everything stays in this folder.
+        cands += [os.path.join(REPO, ".venv"), os.path.join(REPO, "venv")]
     for c in cands:
         py = venv_python(c)
         if os.path.exists(py):
@@ -1284,9 +1313,9 @@ def parse_args(argv=None):
     t.add_argument("--cfg-options", nargs="+", default=None, help="extra mmengine overrides, key=value")
 
     s = p.add_argument_group("setup")
-    s.add_argument("--venv", default=None, help="virtualenv to use/create (default: reuse a working one, else ./.venv)")
+    s.add_argument("--venv", default=None, help="virtualenv to use/create (default: <repo>/.venv)")
     s.add_argument("--data-dir", default=None,
-                   help="where the raw dataset lives / is downloaded to (default ~/datasets/VisDrone or ~/datasets/DOTAv1)")
+                   help="where the raw dataset lives / is downloaded to (default <repo>/datasets/VisDrone or <repo>/datasets/DOTAv1)")
     s.add_argument("--dota-tile", type=int, default=1024, help="DOTA tile size in px")
     s.add_argument("--dota-gap", type=int, default=200, help="DOTA tile overlap in px")
     s.add_argument("--skip-test-split", action="store_true", help="don't download the test-dev split")
@@ -1313,6 +1342,8 @@ def parse_args(argv=None):
     ds = DATASETS[args.dataset]
     args.config = args.config or ds["config"]
     args.data_dir = args.data_dir or ds["data_dir"]
+    if not os.path.isabs(os.path.expanduser(args.data_dir)):
+        args.data_dir = os.path.join(REPO, args.data_dir)
     args.batch_size = args.batch_size or ds["batch_size"]
     return args
 
@@ -1332,6 +1363,7 @@ def go_background():
 
 
 def main(argv=None):
+    keep_everything_in_repo()
     if len(sys.argv) > 1 and sys.argv[1] == "_convert":
         convert_visdrone_to_coco(*sys.argv[2:5])
         return 0

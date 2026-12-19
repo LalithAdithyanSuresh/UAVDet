@@ -14,6 +14,22 @@ tail -f logs/launch_*.log                                             # watch it
 Run `python3 launch_train.py --num-gpus 4 --dry-run` first to see which GPUs it
 would pick without installing anything.
 
+## Everything stays inside the repo folder
+
+The launcher writes nothing to your home directory or `/tmp`:
+
+| What | Where |
+|---|---|
+| Virtualenv | `.venv/` |
+| Raw datasets, DOTA tiles | `datasets/` |
+| Dataset links + COCO json | `data/` |
+| pip, torch, timm/HuggingFace, CUDA kernel, matplotlib, uv caches; temp files | `.cache/` |
+| Training checkpoints, logs, sanity images | `work_dirs/` |
+| Background-mode logs | `logs/` |
+
+All of these are in `.gitignore`. To wipe everything, delete those folders.
+(DataLoader workers still use `/dev/shm`, which is shared memory in RAM, not disk.)
+
 ## What it decides for you
 
 | Thing | Default | Change with |
@@ -23,8 +39,8 @@ would pick without installing anything.
 | DataLoader workers | from the CPU count (2–10 per GPU) | `--workers` |
 | Dataset | VisDrone | `--dataset visdrone` or `--dataset dota1.0` |
 | Config | `uavdet_fast_multigpu_visdrone.py` / `uavdet_fast_multigpu_dota.py` in `configs/uavdet/` | `--config` |
-| Virtualenv | reuses a working one (`$VIRTUAL_ENV`, `./.venv`, `./venv`, `../venv`), else creates `./.venv` | `--venv` |
-| Raw data | `~/datasets/VisDrone` → `data/coco/`, or `~/datasets/DOTAv1` → tiles → `data/dota1.0/` (downloaded if missing) | `--data-dir` |
+| Virtualenv | `./.venv` inside the repo (reused if it already works) | `--venv` |
+| Raw data | `./datasets/VisDrone` → `data/coco/`, or `./datasets/DOTAv1` → tiles → `data/dota1.0/` (downloaded if missing) | `--data-dir` |
 | Notifications | ntfy.sh topic `UAVDET-TRAIN-2026` | `--ntfy-topic`, `--ntfy-server`, `--no-notify` |
 
 Resume after a stop: `python3 launch_train.py --num-gpus 4 --resume --background`.
