@@ -76,6 +76,57 @@ Install the ntfy app and subscribe to `UAVDET-TRAIN-2026`. You get:
 Validation (COCO mAP) runs after every epoch, so every epoch message has a
 fresh score. Use `--epoch-priority low` to make the per-epoch messages silent.
 
+## Test-dev evaluation (numbers for the paper)
+
+Other VisDrone papers report the **test-dev** split (1,610 images). To evaluate a trained
+checkpoint on it, with the same phone notifications:
+
+```bash
+python3 launch_train.py --eval-split test                    # single-scale
+python3 launch_train.py --eval-split test --tta              # multi-scale (320/640/960) + flip TTA
+python3 launch_train.py --eval-split test --checkpoint work_dirs/uavdet_fast_multigpu_visdrone/epoch_200.pth
+python3 launch_train.py --eval-split val                     # the 548 val images
+python3 launch_train.py --num-gpus 4 --eval-after-train test # train, then evaluate on test-dev
+```
+
+- **No training happens with `--eval-split`.** The launcher does the usual setup checks, downloads and converts
+  test-dev if it is missing, picks one free GPU (`--gpus 3` to choose it), and runs `tools/deep_eval_visdrone.py`.
+- **Checkpoint:** `--checkpoint PATH`, otherwise the **latest** checkpoint training wrote: mmengine's
+  `last_checkpoint` pointer, else the newest `*.pth` in the work dir (`--work-dir` to point elsewhere).
+- **Protocol:** every metric (AP, AP50, AP75, AP_s, AP_m, AP_l, AR) is computed at **maxDets=500**, the VisDrone /
+  UAVDet Table 3 protocol. The trainer's built-in COCO metric does not do this: with `proposal_nums=(500, 100, 10)`
+  pycocotools reports AP at 100 detections and AP50/AP75/AP_s/AP_m/AP_l at only 10. So take paper numbers from
+  this command, not from the training log.
+- **Density score:** off by default (plain class score, as in the paper). `--density-score-at-test` multiplies the
+  density map into the score (ablation A6).
+- **TTA:** keeps `--tta-max-dets` boxes per image after merging the views (default 500, the same as single-scale).
+- **Live progress on your phone** (`--progress-every 10`, `--images-every 100`):
+  - every 10 images: running AP50 / AP75 over all images so far, then precision / recall / F1 and
+    small-object recall over the last 100 images, GT and detections per image, img/s and ETA. These are
+    online approximations; the exact COCO numbers come at the end;
+  - every 100 images: that image with boxes drawn (green = correct, red = false positive, orange = missed).
+  - Messages are sent from a background thread, so inference never waits on the network.
+  - ntfy.sh rate-limits bursts, so progress texts are spaced `--progress-min-interval` seconds apart
+    (default 2) and a newer update replaces an unsent one. All images are sent.
+  - Progress uses `--progress-priority low` (no sound).
+- **Output:** `<work_dir>/deep_evaluation/<split>/`:
+  - `paper_metrics_<split>_nodensmul[_tta].json`: AP / AP50 / AP75 / APs / APm / APl / AR500 in %, keyed like
+    `BASS-Det_Paper/data/scores.json`;
+  - the full text and JSON report, with:
+    - AP / AP50 / AP75 / AP_s/m/l at 500 and at 100 detections, and AR@10/100/500 and AR_s/m/l;
+    - AP at every IoU threshold 0.50 to 0.95;
+    - per-class AP / AP50 / AP75 / AP_s/m/l / AR;
+    - precision / recall / F1 (overall and per class) at the score threshold and at the best-F1 threshold;
+    - GT and detection counts;
+    - speed (ms/img, FPS, peak GPU memory; forward + NMS, no data loading; single-scale only);
+  - plots: `pr_curves_*.png`, `per_class_ap_*.png`, `ap_vs_iou_f1_*.png`, and confusion matrices;
+  - `detections_<split>.../`: 16 drawn images (the densest quarter plus evenly spaced others) and `gallery_*.jpg`;
+  - `progress/`: the every-100th images.
+- **ntfy at the end:**
+  - the result, titled `... test | AP 25.6`, with all headline metrics, F1 and speed in the body;
+  - the detection gallery, PR curves, per-class AP, AP-vs-IoU/F1 and the confusion matrix as images;
+  - a high-priority alert if it fails or stalls.
+
 ## Speed settings in the fast config
 
 Same model, optimizer, LR schedule, augmentation and effective batch as

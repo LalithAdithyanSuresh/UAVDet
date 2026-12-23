@@ -106,7 +106,7 @@ except Exception:
     _ext_mod.__loader__ = None
     sys.modules["mmcv._ext"] = _ext_mod
 
-from mmengine.config import Config
+from mmengine.config import Config, ConfigDict
 from mmengine.fileio import load
 from mmengine.registry import init_default_scope
 from mmengine.runner import Runner
@@ -117,6 +117,9 @@ from pycocotools.cocoeval import COCOeval
 from mmdet.evaluation import DumpDetResults, bbox_overlaps
 from mmdet.registry import DATASETS
 from mmdet.utils import register_all_modules
+
+sys.path.insert(0, osp.dirname(osp.abspath(__file__)))
+import eval_extras  # noqa: E402  (live progress hook, box images, extended metrics)
 
 
 VISDRONE_CLASSES = (
@@ -297,9 +300,14 @@ def ensure_visdrone_split_ready(repo_dir, split="test", custom_data_dir=None):
 
 
 def find_best_checkpoint(work_dir, user_ckpt=None):
-    """Finds the best or latest epoch_200 checkpoint in work_dir."""
-    if user_ckpt and osp.exists(user_ckpt):
+    """--checkpoint if given, else the latest checkpoint written to work_dir."""
+    if user_ckpt:
+        if not osp.exists(user_ckpt):
+            raise FileNotFoundError(f"--checkpoint {user_ckpt} does not exist")
         return osp.abspath(user_ckpt)
+    latest = eval_extras.latest_checkpoint(work_dir)
+    if latest:
+        return latest
 
     epoch200 = osp.join(work_dir, "epoch_200.pth")
     best_ckpts = sorted(
@@ -323,7 +331,7 @@ def find_best_checkpoint(work_dir, user_ckpt=None):
     raise FileNotFoundError(f"No checkpoint found in {work_dir}")
 
 
-def compute_detailed_coco_metrics(ann_file, results_pkl, dataset):
+def compute_detailed_coco_metrics(ann_file, results_pkl, dataset, return_eval=False):
     """Runs pycocotools COCOeval with maxDets=(10, 100, 500) and extracts full global + per-class metrics."""
     coco_gt = COCO(ann_file)
     coco_results = []
@@ -401,6 +409,8 @@ def compute_detailed_coco_metrics(ann_file, results_pkl, dataset):
             "AR_500": _mean_valid(rec[:, k, 0, 2]),
         }
 
+    if return_eval:
+        return global_metrics, per_class_metrics, coco_eval, coco_gt
     return global_metrics, per_class_metrics
 
 
@@ -568,12 +578,17 @@ def evaluate_split(
     from_pkl=False,
     sqrt_scores=False,
     no_density_mul=False,
+    tta=False,
+    tta_max_dets=500,
+    progress_every=10,
+    images_every=100,
+    gallery_n=16,
 ):
     repo_dir = osp.abspath(osp.join(osp.dirname(__file__), ".."))
     _, ann_file = ensure_visdrone_split_ready(repo_dir, split=split, custom_data_dir=data_dir)
 
     os.makedirs(save_dir, exist_ok=True)
-    suffix = "_nodensmul" if no_density_mul else ""
+    suffix = ("_nodensmul" if no_density_mul else "") + ("_tta" if tta else "")
     pkl_path = osp.join(save_dir, f"predictions_{split}{suffix}.pkl")
     prev_pkl_path = osp.join(save_dir, f"predictions_{split}.pkl")
 
@@ -594,6 +609,22 @@ def evaluate_split(
     cfg.test_dataloader.dataset.ann_file = split_ann_rel
     cfg.test_dataloader.dataset.data_prefix = dict(img=split_img_prefix)
 
+    if tta:
+        # Multi-scale + flip test-time augmentation from the config (tta_model / tta_pipeline:
+        # 320/640/960 px x {flip, no flip}, merged by NMS). The merged result keeps up to
+        # tta_max_dets boxes so it is scored under the same maxDets=500 protocol as single-scale.
+        if "tta_model" not in cfg or "tta_pipeline" not in cfg:
+            raise RuntimeError(f"--tta needs tta_model and tta_pipeline in {cfg_path}")
+        cfg.tta_model.tta_cfg.max_per_img = tta_max_dets
+        cfg.model = ConfigDict(**cfg.tta_model, module=cfg.model)
+        cfg.test_dataloader.dataset.pipeline = cfg.tta_pipeline
+        cfg.test_dataloader.batch_size = min(batch_size, 2)
+        # The wrapped model's keys gain a "module." prefix, which neither the runner's checkpoint
+        # loader nor EMAHook expect. Saved checkpoints already hold the EMA weights in
+        # "state_dict" (EMAHook swaps them in before saving), so drop the hook and load explicitly.
+        cfg.custom_hooks = [h for h in cfg.get("custom_hooks", []) if h.get("type") != "EMAHook"]
+        cfg.load_from = None
+
     cfg.test_evaluator = [
         dict(
             type="CocoMetric",
@@ -606,9 +637,12 @@ def evaluate_split(
     ]
 
     total_params = 4.39
+    speed = None
     if not (from_pkl and osp.exists(pkl_path)):
         print("\n" + "=" * 80)
         mode_str = "NO-DENSITY-MUL (use_density_at_test=False, pure p_cls)" if no_density_mul else "DEFAULT (use_density_at_test=True, p_cls * M_density)"
+        if tta:
+            mode_str += f" + multi-scale/flip TTA (max {tta_max_dets} dets)"
         print(f"[DeepEval] Running Inference & COCO Evaluation on VisDrone2019-{split.upper()}")
         print(f"           Mode       : {mode_str}")
         print(f"           Checkpoint : {ckpt_path}")
@@ -617,13 +651,40 @@ def evaluate_split(
         print("=" * 80 + "\n")
 
         runner = Runner.from_cfg(cfg)
+        if tta:
+            ckpt = torch.load(ckpt_path, map_location="cpu")
+            sd = ckpt.get("state_dict", ckpt)
+            sd = {k[len("module."):] if k.startswith("module.") else k: v for k, v in sd.items()}
+            detector = runner.model.module
+            missing, unexpected = detector.load_state_dict(sd, strict=False)
+            if missing:
+                raise RuntimeError(f"TTA: {len(missing)} weights missing from {ckpt_path}, e.g. {missing[:5]}")
+            print(f"[DeepEval] TTA: loaded {len(sd)} tensors into the detector"
+                  f"{f' ({len(unexpected)} unused)' if unexpected else ''}")
 
         # Count parameters
         total_params = sum(p.numel() for p in runner.model.parameters()) / 1e6
         trainable_params = sum(p.numel() for p in runner.model.parameters() if p.requires_grad) / 1e6
         print(f"[Model Complexity] Total Parameters: {total_params:.2f}M (Trainable: {trainable_params:.2f}M)")
 
+        progress = None
+        if progress_every or images_every:
+            gt_live = eval_extras.GroundTruth(COCO(ann_file))
+            progress = eval_extras.EvalProgressHook(
+                gt_live, osp.join(repo_dir, "data", "coco", split_img_prefix), save_dir,
+                total=len(gt_live.coco.imgs), every=progress_every, images_every=images_every,
+                score_thr=score_thr, tag=f"{split}{suffix}")
+            runner.register_hook(progress, priority="LOWEST")
+
         runner.test()
+        if not tta:
+            try:
+                speed = eval_extras.benchmark_speed(runner)
+                if speed:
+                    print(f"[DeepEval] Speed: {speed['ms_per_img']:.2f} ms/img, {speed['fps']:.1f} FPS "
+                          f"(batch {speed['batch']}), peak GPU memory {speed['peak_mem_gb']:.2f} GB")
+            except Exception as e:  # noqa: BLE001 - speed is a bonus, never fail the evaluation
+                print(f"[DeepEval] Speed benchmark skipped: {e}")
     else:
         print(f"\n[DeepEval] Reusing cached predictions from {pkl_path} (--from-pkl active)...")
 
@@ -636,7 +697,26 @@ def evaluate_split(
 
     dataset = DATASETS.build(cfg.test_dataloader.dataset)
 
-    global_m, class_m = compute_detailed_coco_metrics(ann_file, results, dataset)
+    for i, r in enumerate(results):  # make sure every record carries its image id / path
+        if isinstance(r, dict):
+            info = dataset.get_data_info(i)
+            r.setdefault("img_id", info["img_id"])
+            r.setdefault("img_path", info.get("img_path"))
+
+    global_m, class_m, coco_eval, coco_gt = compute_detailed_coco_metrics(ann_file, results, dataset,
+                                                                          return_eval=True)
+    gt_all = eval_extras.GroundTruth(coco_gt)
+    tag = f"{split}{suffix}"
+    print("[DeepEval] Extended metrics, PR curves and detection images...")
+    extended = eval_extras.extended_metrics(coco_eval, gt_all, results, save_dir, tag, score_thr=score_thr)
+    gallery, gallery_imgs = eval_extras.make_gallery(
+        gt_all, results, osp.join(repo_dir, "data", "coco", split_img_prefix),
+        osp.join(save_dir, f"detections_{tag}"), tag, score_thr=score_thr, n=gallery_n)
+    extended["plots"]["gallery"] = gallery
+    extended["gallery_images"] = gallery_imgs
+    extended["speed"] = speed
+    print(f"[DeepEval] Detection images: {len(gallery_imgs)} in {osp.join(save_dir, f'detections_{tag}')}"
+          f"{f', grid {gallery}' if gallery else ''}")
 
     # Also load previous (with density mul) metrics if we are running --no-density-mul and prev_pkl_path exists
     prev_global_m, prev_class_m, prev_norm_cm_030 = None, None, None
@@ -699,6 +779,7 @@ def evaluate_split(
         "norm_cm": norm_cm,
         "cm_single_path": cm_single_path,
         "cm_compare_path": cm_compare_path,
+        "extended": extended,
     }
 
 
@@ -855,6 +936,8 @@ def generate_deep_analysis_report(eval_data, save_dir):
     )
     lines.append("=" * 92)
 
+    if eval_data.get("extended"):
+        lines += eval_extras.extended_lines(eval_data["extended"], eval_data["extended"].get("speed"))
     report_text = "\n".join(lines)
     print("\n" + report_text + "\n")
 
@@ -874,6 +957,8 @@ def generate_deep_analysis_report(eval_data, save_dir):
                 "global_metrics": eval_data["global"],
                 "per_class_metrics": eval_data["per_class"],
                 "normalized_confusion_matrix": eval_data["norm_cm"].tolist(),
+                "confusion_matrix_png": eval_data["cm_single_path"],
+                "extended_metrics": eval_data.get("extended"),
             },
             f,
             indent=2,
@@ -943,6 +1028,23 @@ def main():
         action="store_true",
         help="Disable test-time score_factors multiplication (use_density_at_test=False) so scores = pure p_cls while keeping feature modulation active",
     )
+    parser.add_argument(
+        "--tta",
+        action="store_true",
+        help="Multi-scale (320/640/960) + horizontal-flip test-time augmentation from the config's tta_model/tta_pipeline",
+    )
+    parser.add_argument("--progress-every", type=int, default=10,
+                        help="print an [EvalProgress] line with running metrics every N images (0 = off)")
+    parser.add_argument("--images-every", type=int, default=100,
+                        help="draw GT vs predictions for every Nth image during inference (0 = off)")
+    parser.add_argument("--gallery", type=int, default=16,
+                        help="detection images drawn after evaluation (densest quarter + evenly spaced)")
+    parser.add_argument(
+        "--tta-max-dets",
+        type=int,
+        default=500,
+        help="Detections kept per image after merging TTA views (default 500, the same maxDets as single-scale)",
+    )
     args = parser.parse_args()
 
     if args.score_thr is None:
@@ -967,6 +1069,11 @@ def main():
             from_pkl=args.from_pkl,
             sqrt_scores=args.sqrt_scores,
             no_density_mul=args.no_density_mul,
+            tta=args.tta,
+            tta_max_dets=args.tta_max_dets,
+            progress_every=args.progress_every,
+            images_every=args.images_every,
+            gallery_n=args.gallery,
         )
         generate_deep_analysis_report(eval_data, sp_dir)
 

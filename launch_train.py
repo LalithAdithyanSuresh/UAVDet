@@ -33,6 +33,16 @@ Datasets: --dataset visdrone (default) or --dataset dota1.0. DOTA v1.0 is
 downloaded, cut into 1024 px tiles with 200 px overlap, converted to
 horizontal-box COCO json, and trained with configs/uavdet/uavdet_fast_multigpu_dota.py.
 
+Evaluation only (VisDrone): --eval-split test evaluates a trained checkpoint on
+VisDrone2019-DET test-dev (1,610 images; --eval-split val for the 548 val images)
+instead of training, with the paper protocol (maxDets=500 for every metric, via
+tools/deep_eval_visdrone.py). Add --tta for multi-scale + flip test-time augmentation.
+--eval-after-train test does the same automatically once training finishes.
+
+    python3 launch_train.py --eval-split test                       # best/epoch_200 checkpoint
+    python3 launch_train.py --eval-split test --tta --background
+    python3 launch_train.py --eval-split test --checkpoint work_dirs/x/epoch_200.pth
+
 Notifications (topic UAVDET-TRAIN-2026 on ntfy.sh by default): one message per
 finished epoch (status, train loss, this epoch's val mAP, best mAP, ETA),
 sanity-check prediction images at iters 10/25/50/100/200/400/700/1000, started,
@@ -918,16 +928,24 @@ def prepare_dataset(args, state):
     if args.dataset == "dota1.0":
         return prepare_dota(args, state)
     coco_root = os.path.join(REPO, "data", "coco")
-    if coco_ready(coco_root) and not args.rebuild_annotations:
-        log(f"Dataset already prepared at {coco_root}")
+    # Splits this run cannot do without. Evaluation-only runs skip train; test is required
+    # when evaluating on it, otherwise it is fetched opportunistically (unless --skip-test-split).
+    required = [] if args.eval_split else ["train", "val"]
+    for sp in (args.eval_split, args.eval_after_train):
+        if sp and sp not in required:
+            required.append(sp)
+    need = {sp: (COCO_SPLITS[sp], f"annotations/instances_{COCO_SPLITS[sp]}.json") for sp in required}
+    if coco_ready(coco_root, need) and not args.rebuild_annotations:
+        log(f"Dataset already prepared at {coco_root} ({', '.join(required)})")
         return
     raw_root = os.path.abspath(os.path.expanduser(args.data_dir))
     os.makedirs(raw_root, exist_ok=True)
 
-    for split in ("train", "val", "test"):
+    wanted = required if args.eval_split else ["train", "val", "test"]
+    for split in wanted:
         if find_visdrone_split(raw_root, split):
             continue
-        if split == "test" and args.skip_test_split:
+        if split == "test" and args.skip_test_split and "test" not in required:
             continue
         zpath = os.path.join(raw_root, os.path.basename(VISDRONE_URLS[split]))
         if not (os.path.exists(zpath) and zipfile.is_zipfile(zpath)):
@@ -956,8 +974,9 @@ def prepare_dataset(args, state):
         if not os.path.exists(out) or args.rebuild_annotations:
             # Uses the venv's Pillow to read image sizes.
             run([py, os.path.abspath(__file__), "_convert", imgs, anns, out], env=build_env(state))
-    if not coco_ready(coco_root):
-        raise LaunchError(f"Dataset preparation finished but {coco_root} is still incomplete.")
+    if not coco_ready(coco_root, need):
+        raise LaunchError(f"Dataset preparation finished but {coco_root} is still incomplete "
+                          f"(needs {', '.join(required)}).")
     log(f"Dataset ready at {coco_root} (images symlinked from {raw_root})")
 
 
@@ -1665,6 +1684,237 @@ def launch_training(args, state, notifier):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Evaluation only: --eval-split val|test (and --eval-after-train)
+# ─────────────────────────────────────────────────────────────────────────────
+SPLIT_NAMES = {"test": "VisDrone2019-DET test-dev (1,610 images)", "val": "VisDrone2019-DET val (548 images)"}
+
+
+def resolve_work_dir(args, state):
+    wd = args.work_dir or read_max_epochs(state, os.path.join(REPO, args.config), [])[1]
+    if not wd:
+        wd = os.path.join("work_dirs", os.path.splitext(os.path.basename(args.config))[0])
+    return wd if os.path.isabs(wd) else os.path.join(REPO, wd)
+
+
+def find_eval_checkpoint(args, state, work_dir):
+    """--checkpoint if given, else the latest checkpoint the training wrote: mmengine's
+    `last_checkpoint` pointer in the work dir, else the newest *.pth there."""
+    if args.checkpoint:
+        ck = os.path.abspath(os.path.expanduser(args.checkpoint))
+        if not os.path.isfile(ck):
+            raise LaunchError(f"--checkpoint {args.checkpoint} does not exist.")
+        return ck
+    ptr = os.path.join(work_dir, "last_checkpoint")
+    if os.path.isfile(ptr):
+        with open(ptr) as f:
+            path = f.read().strip()
+        for cand in (path, os.path.join(work_dir, os.path.basename(path))):
+            if cand and os.path.isfile(cand):
+                return os.path.abspath(cand)
+    pths = glob.glob(os.path.join(work_dir, "*.pth"))
+    if pths:
+        return max(pths, key=os.path.getmtime)
+    raise LaunchError(f"No checkpoint found in {work_dir}. Pass --checkpoint PATH or --work-dir DIR.")
+
+
+class ProgressSender:
+    """Background ntfy sender for evaluation progress, so inference never waits on HTTP.
+    Images are queued and all sent; progress messages are coalesced: if a new one arrives
+    before --progress-min-interval has passed, it replaces the unsent one (ntfy.sh rate-limits)."""
+
+    def __init__(self, notifier, min_interval, priority):
+        self.n, self.min, self.priority = notifier, min_interval, priority
+        self.latest, self.files = None, collections.deque()
+        self.cv = threading.Condition()
+        self.closing, self.last, self.last_kind = False, 0.0, "text"
+        self.sent = self.dropped = 0
+        self.th = threading.Thread(target=self._run, daemon=True)
+        self.th.start()
+
+    def progress(self, title, body):
+        with self.cv:
+            if self.latest:
+                self.dropped += 1
+            self.latest = (title, body)
+            self.cv.notify()
+
+    def image(self, title, msg, path):
+        with self.cv:
+            self.files.append((title, msg, path))
+            self.cv.notify()
+
+    def _run(self):
+        while True:
+            with self.cv:
+                while not self.closing and not self.latest and not self.files:
+                    self.cv.wait()
+                if self.closing and not self.files:
+                    return
+                wait = self.min - (time.time() - self.last)
+                if wait > 0:
+                    self.cv.wait(wait)
+                    continue
+                # alternate when both are waiting, so neither images nor progress starve
+                if self.files and (not self.latest or self.closing or self.last_kind == "text"):
+                    kind, item = "file", self.files.popleft()
+                else:
+                    kind, item, self.latest = "text", self.latest, None
+                self.last_kind = kind
+            if kind == "file":
+                self.n.send_file(item[0], item[1], item[2], priority=self.priority, tags=("framed_picture",))
+            else:
+                self.n.send(item[0], item[1], priority=self.priority, tags=("hourglass_flowing_sand",))
+            self.last = time.time()
+            self.sent += 1
+
+    def close(self, timeout=600):
+        """Drop the unsent progress text (the final result supersedes it), finish queued images."""
+        with self.cv:
+            if self.latest:
+                self.dropped += 1
+            self.latest, self.closing = None, True
+            self.cv.notify()
+        self.th.join(timeout)
+
+
+RE_EVAL_PROGRESS = re.compile(r"\[EvalProgress\] (\{.*\})")
+RE_EVAL_PREVIEW = re.compile(r"\[EvalPreview\] (\{.*\})")
+
+
+def _progress_text(d):
+    eta = f"{human_duration(d['eta_s'])}" if d.get("eta_s") is not None else "?"
+    return (f"Running AP50 {d['ap50']} | AP75 {d['ap75']} (all {d['done']} images so far, approx.)\n"
+            f"Last {d['window']} images @score thr: P {d['precision']} R {d['recall']} F1 {d['f1']} | "
+            f"small-object recall {d['small_recall']}\n"
+            f"GT/img {d['gt_per_img']} | dets/img {d['dets_per_img']} | {d['img_per_s']} img/s | ETA {eta}")
+
+
+def run_evaluation(args, state, notifier, split):
+    """Evaluate one checkpoint on one VisDrone split with tools/deep_eval_visdrone.py, which scores
+    every metric at maxDets=500 (the VisDrone / UAVDet Table 3 protocol), then push the numbers."""
+    work_dir = resolve_work_dir(args, state)
+    ckpt = find_eval_checkpoint(args, state, work_dir)
+    gpu = state["gpus"][0]
+    mode = "multi-scale + flip TTA" if args.tta else "single-scale"
+    density = "density map multiplied into the score" if args.density_score_at_test else "plain class score"
+    bs = args.batch_size or 8
+    cmd = [venv_python(state["venv"]), "tools/deep_eval_visdrone.py",
+           "--config", os.path.join(REPO, args.config), "--work-dir", work_dir, "--checkpoint", ckpt,
+           "--split", split, "--batch-size", str(bs), "--data-dir", args.data_dir]
+    if not args.density_score_at_test:
+        cmd.append("--no-density-mul")
+    if args.tta:
+        cmd += ["--tta", "--tta-max-dets", str(args.tta_max_dets)]
+    cmd += ["--progress-every", str(args.progress_every), "--images-every", str(args.images_every),
+            "--gallery", str(args.gallery)]
+    suffix = ("" if args.density_score_at_test else "_nodensmul") + ("_tta" if args.tta else "")
+    out_dir = os.path.join(work_dir, "deep_evaluation", split)
+
+    summary = (f"{SPLIT_NAMES[split]}, {mode}, {density}. Checkpoint {os.path.relpath(ckpt, REPO) if ckpt.startswith(REPO + os.sep) else ckpt}, "
+               f"GPU {gpu} ({state.get('gpu_names', {}).get(str(gpu), 'GPU')}). Results: {out_dir}")
+    log("Evaluating:\n  " + " ".join(cmd) + "\n  " + summary)
+    notifier.send(f"{LABEL} {split} evaluation started", summary, priority="low", tags=("mag",))
+
+    env = build_env(state)
+    env.update({"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": str(gpu),
+                "UAVDET_SKIP_BS_PROBE": "1", "PYTHONUNBUFFERED": "1"})
+    t0 = time.time()
+    mon = Monitor(args, notifier, 0, label=f"{LABEL} {split} eval")
+    live = ProgressSender(notifier, args.progress_min_interval, args.progress_priority)
+    pct = lambda d: f"{d['done']}/{d['total']} ({100 * d['done'] / max(d['total'], 1):.0f}%)"
+    proc = subprocess.Popen(cmd, cwd=REPO, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, bufsize=1, errors="replace", start_new_session=True)
+    state["proc"] = proc
+    stop = threading.Event()
+    threading.Thread(target=mon.watchdog, args=(proc, stop), daemon=True).start()
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        mon.tail.append(line.rstrip())
+        with mon.lock:
+            mon.last_output = time.time()
+        m = RE_EVAL_PROGRESS.search(line)
+        if m:
+            try:
+                d = json.loads(m.group(1))
+                live.progress(f"{LABEL} {split} {pct(d)} | AP50~{d['ap50']}", _progress_text(d))
+            except (ValueError, KeyError):
+                pass
+            continue
+        m = RE_EVAL_PREVIEW.search(line)
+        if m:
+            try:
+                d = json.loads(m.group(1))
+                live.image(f"{LABEL} {split} image {pct(d)}",
+                           f"{d['file']}: green = correct, red = false positive, orange = missed. "
+                           f"Running AP50 {d['ap50']}, last {d['window']} imgs P {d['precision']} "
+                           f"R {d['recall']}", d["path"])
+            except (ValueError, KeyError):
+                pass
+    rc = proc.wait()
+    stop.set()
+    state["proc"] = None
+    if state.get("stopping"):
+        live.close(timeout=5)
+        return rc
+
+    report = os.path.join(out_dir, f"deep_analysis_{split}{suffix}.json")
+    if rc != 0 or not os.path.isfile(report):
+        last_err = next((l for l in reversed(mon.tail) if re.search(r"Error|error:|Exception", l)),
+                        mon.tail[-1] if mon.tail else "no output")
+        live.close(timeout=30)
+        notifier.send(f"{LABEL} {split} evaluation FAILED",
+                      f"Exit code {rc} after {human_duration(time.time() - t0)}. {summary}\n"
+                      f"Last error: {last_err[-400:]}", priority="high", tags=("x",))
+        log(f"Evaluation failed (exit {rc}). Last error: {last_err}")
+        return rc or 1
+
+    with open(report) as f:
+        rep_json = json.load(f)
+    g = rep_json["global_metrics"]
+    paper = {"AP": g["AP"], "AP50": g["AP50"], "AP75": g["AP75"], "APs": g["AP_s"], "APm": g["AP_m"],
+             "APl": g["AP_l"], "AR500": g["AR_500"]}
+    paper = {k: round(v, 1) for k, v in paper.items()}
+    params = rep_json.get("params_m")
+    live.close()  # queued preview images first, so the result and the plots arrive last
+    log(f"Live progress: {live.sent} ntfy messages sent, {live.dropped} superseded by newer ones.")
+    paper_file = os.path.join(out_dir, f"paper_metrics_{split}{suffix}.json")
+    with open(paper_file, "w") as f:
+        json.dump(dict(split=split, tta=args.tta, density_score_at_test=args.density_score_at_test,
+                       checkpoint=ckpt, params_M=round(params, 2) if params else None,
+                       protocol="COCO bbox, maxDets=500 for every metric", **paper), f, indent=2)
+
+    ext = rep_json.get("extended_metrics") or {}
+    table = (f"AP {paper['AP']:.1f} | AP50 {paper['AP50']:.1f} | AP75 {paper['AP75']:.1f}\n"
+             f"AP_s {paper['APs']:.1f} | AP_m {paper['APm']:.1f} | AP_l {paper['APl']:.1f}\n"
+             f"AR@10 {g.get('AR_10', 0):.1f} | AR@100 {g.get('AR_100', 0):.1f} | AR@500 {paper['AR500']:.1f}\n"
+             f"AP@100 dets {g.get('AP_100', 0):.1f}" + (f" | params {params:.2f} M" if params else ""))
+    if ext.get("operating_point"):
+        op, bf = ext["operating_point"], ext["best_f1"]
+        table += (f"\n@score {op['score_thr']:.2f}: P {op['precision']:.1f} R {op['recall']:.1f} F1 {op['f1']:.1f}"
+                  f" | best F1 {bf['f1']:.1f} @ {bf['score_thr']:.2f}")
+    if ext.get("speed"):
+        sp = ext["speed"]
+        table += f"\nSpeed {sp['fps']:.1f} FPS ({sp['ms_per_img']:.1f} ms/img, batch {sp['batch']}), {sp['peak_mem_gb']:.2f} GB"
+    log(f"{SPLIT_NAMES[split]}, {mode}:\n{table}\n  Paper numbers: {paper_file}\n"
+        f"  Full report:   {report[:-5]}.txt")
+    notifier.send(f"{LABEL} {split} | AP {paper['AP']:.1f}" + (" (TTA)" if args.tta else ""),
+                  f"{SPLIT_NAMES[split]}, {mode}, maxDets 500.\n{table}\n"
+                  f"Checkpoint: {os.path.basename(ckpt)}. Took {human_duration(time.time() - t0)}.\n"
+                  f"Numbers: {paper_file}", priority="default", tags=("white_check_mark", "bar_chart"))
+    plots = ext.get("plots") or {}
+    finals = [("detections", plots.get("gallery"), "16 test images: green correct, red false positive, orange missed"),
+              ("PR curves", plots.get("pr_curves"), "precision-recall per class at IoU 0.5"),
+              ("per-class AP", plots.get("per_class_ap"), "AP and AP50 per class"),
+              ("AP vs IoU / F1", plots.get("ap_iou_f1"), "AP at each IoU threshold; F1 vs score threshold"),
+              ("confusion matrix", os.path.join(out_dir, f"confusion_matrix_{split}{suffix}.png"), mode)]
+    for name, path, msg in finals:
+        if path and os.path.isfile(path):
+            notifier.send_file(f"{LABEL} {split} {name}", f"{SPLIT_NAMES[split]}: {msg}", path,
+                               priority="low", tags=("framed_picture",))
+    return 0
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # CLI
 # ─────────────────────────────────────────────────────────────────────────────
 def parse_args(argv=None):
@@ -1672,7 +1922,8 @@ def parse_args(argv=None):
         description="Set up and launch UAVDet multi-GPU training in one go.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     g = p.add_argument_group("GPUs")
-    g.add_argument("--num-gpus", type=int, default=4, help="how many GPUs to train on")
+    g.add_argument("--num-gpus", type=int, default=None,
+                   help="how many GPUs to use (default: 4 for training, 1 for --eval-split)")
     g.add_argument("--gpus", default=None,
                    help="comma-separated GPU ids to choose from (default: any of them)")
     g.add_argument("--max-mem-used", type=int, default=1500,
@@ -1730,6 +1981,31 @@ def parse_args(argv=None):
     s.add_argument("--dry-run", action="store_true",
                    help="only run the checks and GPU selection and print the launch command")
 
+    e = p.add_argument_group("evaluation (VisDrone only; paper protocol, maxDets=500)")
+    e.add_argument("--eval-split", choices=["test", "val"], default=None,
+                   help="don't train: evaluate a checkpoint on this split. test = VisDrone2019-DET "
+                        "test-dev (1,610 images), the split other papers report")
+    e.add_argument("--eval-after-train", choices=["test", "val"], default=None,
+                   help="after training finishes, evaluate the final checkpoint on this split")
+    e.add_argument("--checkpoint", default=None,
+                   help="checkpoint to evaluate (default: the latest one written to the work dir)")
+    e.add_argument("--tta", action="store_true",
+                   help="multi-scale (320/640/960) + horizontal-flip test-time augmentation")
+    e.add_argument("--tta-max-dets", type=int, default=500,
+                   help="boxes kept per image after merging the TTA views")
+    e.add_argument("--progress-every", type=int, default=10,
+                   help="ntfy progress with running metrics every N images (0 = off)")
+    e.add_argument("--images-every", type=int, default=100,
+                   help="ntfy an image with drawn boxes every N images (0 = off)")
+    e.add_argument("--gallery", type=int, default=16, help="detection images drawn after evaluation")
+    e.add_argument("--progress-min-interval", type=float, default=2.0,
+                   help="minimum seconds between progress pushes; faster updates are coalesced "
+                        "(ntfy.sh rate-limits bursts)")
+    e.add_argument("--progress-priority", default="low", choices=sorted(Notifier.PRIORITY),
+                   help="ntfy priority of progress messages and images ('low' = no sound)")
+    e.add_argument("--density-score-at-test", action="store_true",
+                   help="multiply the density map into the class score (ablation A6; off in the paper)")
+
     n = p.add_argument_group("notifications")
     n.add_argument("--ntfy-topic", default="UAVDET-TRAIN-2026")
     n.add_argument("--ntfy-server", default="https://ntfy.sh")
@@ -1747,6 +2023,15 @@ def parse_args(argv=None):
         if not args.work_dir:
             cfg_name = os.path.splitext(os.path.basename(args.config or DATASETS[args.dataset]["config"]))[0]
             args.work_dir = os.path.join(ROOT, "work_dirs", cfg_name)
+    if (args.eval_split or args.eval_after_train) and args.dataset != "visdrone":
+        p.error("--eval-split / --eval-after-train support --dataset visdrone only "
+                "(DOTA test labels are not public; its val tiles are scored during training)")
+    if args.eval_split and args.eval_after_train:
+        p.error("use either --eval-split (no training) or --eval-after-train, not both")
+    if args.tta and not (args.eval_split or args.eval_after_train):
+        p.error("--tta needs --eval-split or --eval-after-train")
+    if args.num_gpus is None:
+        args.num_gpus = 1 if args.eval_split else 4
     ds = DATASETS[args.dataset]
     args.config = args.config or ds["config"]
     args.data_dir = args.data_dir or ds["data_dir"]
@@ -1805,7 +2090,8 @@ def main(argv=None):
                     os.killpg(proc.pid, signal.SIGKILL)
                 except Exception:  # noqa: BLE001
                     pass
-        notifier.send(f"{LABEL} stopped", "Training was stopped by a signal (Ctrl+C / kill).",
+        notifier.send(f"{LABEL} stopped", f"{'Evaluation' if args.eval_split else 'Training'} was stopped "
+                      f"by a signal (Ctrl+C / kill).",
                       priority="low", tags=("stop_sign",))
         sys.exit(130)
 
@@ -1838,16 +2124,28 @@ def main(argv=None):
     log(f"Setup finished in {human_duration(time.time() - t_setup)}.")
 
     if args.setup_only:
-        log("--setup-only: not starting training.")
+        log("--setup-only: not starting " + ("evaluation." if args.eval_split else "training."))
         return 0
     if args.dry_run:
         state.setdefault("gpu_names", {})
-        log(f"--dry-run: would train on GPUs {state['gpus']}")
+        if args.eval_split:
+            log(f"--dry-run: would evaluate on {SPLIT_NAMES[args.eval_split]} "
+                f"({'TTA' if args.tta else 'single-scale'}) on GPU {state['gpus'][0]}")
+        else:
+            log(f"--dry-run: would train on GPUs {state['gpus']}"
+                + (f", then evaluate on {args.eval_after_train}" if args.eval_after_train else ""))
         return 0
 
-    header(len(steps) + 1, len(steps) + 1, "Training")
     try:
-        return launch_training(args, state, notifier)
+        if args.eval_split:
+            header(len(steps) + 1, len(steps) + 1, f"Evaluation on {args.eval_split}")
+            return run_evaluation(args, state, notifier, args.eval_split)
+        header(len(steps) + 1, len(steps) + 1, "Training")
+        rc = launch_training(args, state, notifier)
+        if rc == 0 and args.eval_after_train and not state.get("stopping"):
+            header(len(steps) + 1, len(steps) + 1, f"Evaluation on {args.eval_after_train}")
+            return run_evaluation(args, state, notifier, args.eval_after_train)
+        return rc
     except LaunchError as e:
         log(f"FAILED: {e}")
         notifier.send(f"{LABEL} launch FAILED", str(e)[-600:], priority="high", tags=("x",))
