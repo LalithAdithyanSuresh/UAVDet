@@ -127,6 +127,44 @@ python3 launch_train.py --num-gpus 4 --eval-after-train test # train, then evalu
   - the detection gallery, PR curves, per-class AP, AP-vs-IoU/F1 and the confusion matrix as images;
   - a high-priority alert if it fails or stalls.
 
+
+## DOTA v1.0 evaluation (Task 2, horizontal boxes)
+
+```bash
+python3 launch_train.py --dataset dota1.0 --eval-split val  --data-root /home/jovyan/work/UAVDet-data --background
+python3 launch_train.py --dataset dota1.0 --eval-split test --data-root /home/jovyan/work/UAVDet-data --background
+```
+
+- **Both splits:** inference on 1024 px tiles (200 px overlap, as in training); then the tiles are merged
+  back onto the full images (shift by the tile offset, per-class NMS at IoU 0.3: `--merge-nms` in
+  `tools/eval_dota.py`).
+- **val (458 images):** scored like the official server's Task 2. That is VOC07 11-point AP50 per class;
+  "difficult" objects are ignored; IoU uses the +1 pixel rule. The code is checked against the devkit's
+  `voc_eval` logic. The extras are all-point AP50, mAP75, mAP50:95 and P/R/F1.
+  It scores the Task 2 files themselves, so the number is exactly what an upload of the same files would give.
+- **test (937 images, no public labels):**
+  - the first run re-downloads DOTAv1.zip (~2 GB) for the test images and tiles them (~10.8k tiles);
+  - it writes `Task2_submission_test.zip`: 15 flat `Task2_<class>.txt` files, one line per box,
+    `image score xmin ymin xmax ymax`. Upload it to the DOTA server: DOTA-v1.0, Task 2;
+  - plus `results_dota_test.zip` with every full image with its boxes drawn, the Task 2 files and the report.
+- **Live ntfy:** progress counts tiles, so the defaults are one image every 500 tiles and a push at most every
+  10 s (`--images-every`, `--progress-min-interval`). On test there are no labels, so progress shows
+  detections per tile only.
+- **Output:** `<work_dir>/deep_evaluation/dota_<split>/`: `dota_<split>_report.{txt,json}`,
+  `paper_metrics_dota_<split>.json`, per-class AP and PR plots, a gallery.
+
+## Results zip (test split, both datasets)
+
+- **What it is:** every test run also writes one zip with:
+  - every image with its boxes drawn (VisDrone test-dev: green correct, red false positive, orange missed;
+    DOTA test: blue boxes, since there are no labels);
+  - the raw predictions: VisDrone txt format `x,y,w,h,score,category,-1,-1` per image, or the DOTA Task 2 files;
+  - the metrics report and the plots.
+- **Where:**
+  - VisDrone: `<work_dir>/deep_evaluation/test/results_visdrone_test_nodensmul.zip`
+  - DOTA: `<work_dir>/deep_evaluation/dota_test/results_dota_test.zip`
+- **Options:** `--no-zip` to skip; for val, run `tools/eval_dota.py` / `tools/deep_eval_visdrone.py` with `--zip-results`.
+
 ## Speed settings in the fast config
 
 Same model, optimizer, LR schedule, augmentation and effective batch as

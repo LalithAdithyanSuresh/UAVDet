@@ -29,6 +29,8 @@ except ImportError:  # allows importing the pure-numpy parts without mmengine
     Hook = object
 
 COL_TP, COL_FP, COL_FN = (60, 200, 60), (230, 40, 40), (255, 165, 0)  # RGB
+COL_DET = (0, 200, 255)  # detections on unlabeled images (DOTA test)
+Image.MAX_IMAGE_PIXELS = None  # DOTA images reach ~20000 px
 
 
 def _font(size):
@@ -192,7 +194,11 @@ class RunningStats:
 
 # ----------------------------------------------------------------------------- drawing
 def draw_detections(img_path, pb, ps, pl, gb, gl, names, out_path, score_thr=0.3, header=(), max_w=1600):
-    """Write a JPG: TP green, FP red, missed GT orange (only detections with score >= score_thr)."""
+    """Write a JPG: TP green, FP red, missed GT orange (only detections with score >= score_thr).
+    gb=None means the image has no labels: every detection is drawn in one colour."""
+    has_gt = gb is not None
+    if not has_gt:
+        gb, gl = np.zeros((0, 4), np.float32), np.zeros(0, np.int64)
     try:
         img = Image.open(img_path).convert("RGB")
     except (OSError, ValueError):
@@ -210,15 +216,16 @@ def draw_detections(img_path, pb, ps, pl, gb, gl, names, out_path, score_thr=0.3
         if not h:
             d.rectangle(b.tolist(), outline=COL_FN, width=lw)
     for b, sc, lab, t in zip(pb * s, ps, pl, tp):
-        col = COL_TP if t else COL_FP
+        col = (COL_TP if t else COL_FP) if has_gt else COL_DET
         d.rectangle(b.tolist(), outline=col, width=lw)
         if b[2] - b[0] >= 28:
             d.text((b[0], max(0, b[1] - 12)), f"{names[lab] if lab < len(names) else lab} {sc:.2f}", fill=col,
                    font=small)
     n_tp, n_fp, n_fn = int(tp.sum()), int((~tp).sum()), int((~hit).sum())
-    lines = list(header) + [
+    lines = list(header) + ([
         f"GT {len(gb)} | dets>={score_thr:.2f} {len(pb)} | TP {n_tp} (green)  FP {n_fp} (red)  missed {n_fn} (orange)",
         f"precision {100 * n_tp / max(n_tp + n_fp, 1):.1f}  recall {100 * n_tp / max(n_tp + n_fn, 1):.1f}  (IoU 0.5)"]
+        if has_gt else [f"detections >= {score_thr:.2f}: {len(pb)}  (no public labels for this split)"])
     font = _font(16)
     bar_h = 22 * len(lines) + 10
     out = Image.new("RGB", (img.width, img.height + bar_h), (25, 25, 25))
@@ -255,20 +262,25 @@ def make_gallery(gt, results, img_dir, out_dir, tag, score_thr=0.3, n=16, cols=4
             paths.append(p)
     if not paths:
         return None, []
+    return save_grid(paths, osp.join(out_dir, f"gallery_{tag}.jpg"), cols, thumb_w), paths
+
+
+def save_grid(paths, gpath, cols=4, thumb_w=800, max_w=3200):
+    """Paste images into a grid (cols wide), at most max_w px wide; returns gpath."""
     tiles = []
     for p in paths:
         im = Image.open(p)
         tiles.append(im.resize((thumb_w, int(im.height * thumb_w / im.width)), Image.LANCZOS))
     th = max(t.height for t in tiles)
     rows = -(-len(tiles) // cols)
-    grid = Image.new("RGB", (cols * thumb_w, rows * th), (0, 0, 0))
+    grid = Image.new("RGB", (min(cols, len(tiles)) * thumb_w, rows * th), (0, 0, 0))
     for k, t in enumerate(tiles):
         grid.paste(t, ((k % cols) * thumb_w, (k // cols) * th))
-    if grid.width > 3200:
-        grid = grid.resize((3200, int(grid.height * 3200 / grid.width)), Image.LANCZOS)
-    gpath = osp.join(out_dir, f"gallery_{tag}.jpg")
+    if grid.width > max_w:
+        grid = grid.resize((max_w, int(grid.height * max_w / grid.width)), Image.LANCZOS)
+    os.makedirs(osp.dirname(gpath), exist_ok=True)
     grid.save(gpath, quality=80)
-    return gpath, paths
+    return gpath
 
 
 # ----------------------------------------------------------------------------- live hook
@@ -276,11 +288,21 @@ class EvalProgressHook(Hook):
     priority = "LOWEST"
 
     def __init__(self, gt, img_dir, out_dir, total, every=10, images_every=100, score_thr=0.3, window=100,
-                 tag="test"):
+                 tag="test", has_gt=True, unit="images"):
+        """has_gt=False: the split has no labels (DOTA test); only detection counts are reported.
+        unit names what one dataset item is in the messages ("images", or "tiles" for DOTA)."""
         self.gt, self.img_dir, self.out_dir, self.total = gt, img_dir, out_dir, total
         self.every, self.images_every, self.tag = every, images_every, tag
+        self.has_gt, self.unit = has_gt, unit
         self.stats = RunningStats(len(gt.names), score_thr=score_thr, window=window)
+        self.dets = collections.deque(maxlen=window)
         self.t0 = None
+
+    def summary(self):
+        if self.has_gt:
+            return dict(self.stats.summary(), unit=self.unit, has_gt=True)
+        return dict(ap50=None, window=len(self.dets), unit=self.unit, has_gt=False,
+                    dets_per_img=round(float(np.mean(self.dets)), 1) if self.dets else 0.0)
 
     def after_test_iter(self, runner, batch_idx, data_batch=None, outputs=None):
         if self.t0 is None:
@@ -289,16 +311,19 @@ class EvalProgressHook(Hook):
             pb, ps, pl, img_id, ip = preds_of(sample)
             gb, gl = self.gt.get(img_id)
             self.stats.update(pb, ps, pl, gb, gl)
+            self.dets.append(int((ps >= self.stats.thr).sum()))
             n = self.stats.images
             if self.every and (n % self.every == 0 or n == self.total):
                 self._emit_progress(n)
             if self.images_every and n % self.images_every == 0:
-                s = self.stats.summary()
+                s = self.summary()
                 ip = ip or self.gt.path(img_id, self.img_dir)
                 out = osp.join(self.out_dir, "progress", f"{self.tag}_{n:05d}_{osp.splitext(osp.basename(ip))[0]}.jpg")
-                path = draw_detections(ip, pb, ps, pl, gb, gl, self.gt.names, out, self.stats.thr, header=[
-                    f"{self.tag} image {n}/{self.total}: {osp.basename(ip)}",
-                    f"running AP50 {s['ap50']} | AP75 {s['ap75']} (approx., all {n} images so far)"])
+                head = [f"{self.tag} {self.unit[:-1]} {n}/{self.total}: {osp.basename(ip)}"]
+                if self.has_gt:
+                    head.append(f"running AP50 {s['ap50']} | AP75 {s['ap75']} (approx., all {n} {self.unit} so far)")
+                path = draw_detections(ip, pb, ps, pl, gb if self.has_gt else None, gl, self.gt.names, out,
+                                       self.stats.thr, header=head)
                 if path:
                     print("[EvalPreview] " + json.dumps(dict(done=n, total=self.total, path=path,
                                                              file=osp.basename(ip), **s)), flush=True)
@@ -306,7 +331,7 @@ class EvalProgressHook(Hook):
     def _emit_progress(self, n):
         el = time.time() - self.t0
         ips = n / el if el > 0 else 0.0
-        s = self.stats.summary()
+        s = self.summary()
         print("[EvalProgress] " + json.dumps(dict(done=n, total=self.total, img_per_s=round(ips, 2),
                                                   eta_s=int((self.total - n) / ips) if ips else None, **s)),
               flush=True)
@@ -466,3 +491,39 @@ def benchmark_speed(runner, max_batches=40, warmup=5):
         dt = time.perf_counter() - t0
     return dict(ms_per_img=1000 * dt / max(n, 1), fps=n / dt, images=n, batch=len(batches[0]["inputs"]),
                 peak_mem_gb=torch.cuda.max_memory_allocated() / 1024 ** 3)
+
+
+# ----------------------------------------------------------------------------- full result packs
+def _draw_job(job):
+    return draw_detections(*job[:8], header=job[8], max_w=job[9])
+
+
+def draw_all(jobs, workers=8):
+    """jobs: (img_path, pb, ps, pl, gb, gl, names, out_path, header, max_w) tuples; drawn in parallel."""
+    import multiprocessing as mp
+    if not jobs:
+        return []
+    try:
+        ctx = mp.get_context("fork")
+    except ValueError:
+        ctx = mp.get_context()
+    with ctx.Pool(max(1, min(workers, os.cpu_count() or 1))) as pool:
+        return [p for p in pool.imap(_draw_job, jobs, chunksize=4) if p]
+
+
+def zip_results(zip_path, entries):
+    """entries: (path, arcname) of files or folders. Images are stored, text is compressed."""
+    import zipfile
+    n = 0
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as z:
+        for src, arc in entries:
+            if not src or not osp.exists(src):
+                continue
+            files = [(src, arc)] if osp.isfile(src) else [
+                (osp.join(r, f), osp.join(arc, osp.relpath(osp.join(r, f), src)))
+                for r, _, fs in os.walk(src) for f in sorted(fs)]
+            for f, a in files:
+                ct = zipfile.ZIP_STORED if f.lower().endswith((".jpg", ".png", ".zip")) else zipfile.ZIP_DEFLATED
+                z.write(f, a, compress_type=ct)
+                n += 1
+    return zip_path, n

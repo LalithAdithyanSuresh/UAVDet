@@ -1031,30 +1031,60 @@ def find_dota_split(raw_root, split):
     return None
 
 
+def find_dota_test_images(raw_root):
+    for base in (os.path.join(raw_root, "DOTAv1"), raw_root):
+        for d in (os.path.join(base, "images", "test"), os.path.join(base, "test", "images")):
+            if os.path.isdir(d) and any(f.lower().endswith((".png", ".jpg", ".tif")) for f in os.listdir(d)):
+                return d
+    return None
+
+
 def prepare_dota(args, state):
+    """Cut DOTA into tiles. Training needs train + val; evaluation only the split it scores.
+    test has no public labels: its tiles are all kept and the json lists images only."""
     info = DATASETS["dota1.0"]
     coco_root = os.path.join(REPO, info["coco_root"])
-    if coco_ready(coco_root, info["splits"]) and not args.rebuild_annotations:
-        log(f"DOTA tiles already prepared at {coco_root}")
+    needed = [] if args.eval_split else ["train", "val"]
+    for sp in (args.eval_split, args.eval_after_train):
+        if sp and sp not in needed:
+            needed.append(sp)
+    need = {sp: (sp, f"annotations/instances_{sp}.json") for sp in needed}
+    if coco_ready(coco_root, need) and not args.rebuild_annotations:
+        log(f"DOTA tiles already prepared at {coco_root} ({', '.join(needed)})")
         return
     raw_root = os.path.abspath(os.path.expanduser(args.data_dir))
     os.makedirs(raw_root, exist_ok=True)
-    if not (find_dota_split(raw_root, "train") and find_dota_split(raw_root, "val")):
-        zpath = os.path.join(raw_root, "DOTAv1.zip")
+    zpath = os.path.join(raw_root, "DOTAv1.zip")
+
+    def get_zip():
         if not (os.path.exists(zpath) and zipfile.is_zipfile(zpath)):
             download(DOTA_URL, zpath)
+
+    labeled = [sp for sp in ("train", "val") if sp in needed]
+    if any(not find_dota_split(raw_root, sp) for sp in labeled):
+        get_zip()
         log("Extracting DOTAv1.zip (~2 GB)...")
         with zipfile.ZipFile(zpath) as z:
             members = [m for m in z.namelist() if "/images/test/" not in m]  # test has no labels
             z.extractall(raw_root, members)
-        if not args.keep_zips:
-            os.remove(zpath)
+    if "test" in needed and not find_dota_test_images(raw_root):
+        get_zip()
+        log("Extracting the DOTA test images from DOTAv1.zip (937 images, no labels)...")
+        with zipfile.ZipFile(zpath) as z:
+            z.extractall(raw_root, [m for m in z.namelist() if "/images/test/" in m or "/test/images/" in m])
+        if not find_dota_test_images(raw_root):
+            raise LaunchError(f"DOTAv1.zip has no test images (looked for images/test under {raw_root}).")
+    if os.path.exists(zpath) and not args.keep_zips:
+        os.remove(zpath)
     tiles_root = os.path.join(raw_root, f"tiles_{args.dota_tile}_gap{args.dota_gap}")
     os.makedirs(os.path.join(tiles_root, "annotations"), exist_ok=True)
     py = venv_python(state["venv"])
-    for split in ("train", "val"):
-        found = find_dota_split(raw_root, split)
-        if not found:
+    for split in needed:
+        if split == "test":
+            found = (find_dota_test_images(raw_root), os.path.join(raw_root, "_no_labels"))
+        else:
+            found = find_dota_split(raw_root, split)
+        if not found or not found[0]:
             raise LaunchError(f"Could not find DOTA {split} images/labels under {raw_root}.")
         out_json = os.path.join(tiles_root, "annotations", f"instances_{split}.json")
         if os.path.exists(out_json) and not args.rebuild_annotations:
@@ -1062,17 +1092,33 @@ def prepare_dota(args, state):
         log(f"Cutting DOTA {split} into {args.dota_tile}px tiles (overlap {args.dota_gap}px)...")
         run([py, os.path.abspath(__file__), "_split_dota", found[0], found[1],
              os.path.join(tiles_root, split), out_json, str(args.dota_tile), str(args.dota_gap),
-             "1" if split == "val" else "0"], env=build_env(state))
-    if os.path.islink(coco_root) or os.path.exists(coco_root):
-        if os.path.islink(coco_root):
+             "0" if split == "train" else "1"], env=build_env(state))
+    if os.path.islink(coco_root):
+        if os.path.realpath(coco_root) != os.path.realpath(tiles_root):
             os.remove(coco_root)
-        else:
-            raise LaunchError(f"{coco_root} exists and is not a symlink; move it away and re-run.")
-    os.makedirs(os.path.dirname(coco_root), exist_ok=True)
-    os.symlink(tiles_root, coco_root)
-    if not coco_ready(coco_root, info["splits"]):
+    elif os.path.exists(coco_root):
+        raise LaunchError(f"{coco_root} exists and is not a symlink; move it away and re-run.")
+    if not os.path.islink(coco_root):
+        os.makedirs(os.path.dirname(coco_root), exist_ok=True)
+        os.symlink(tiles_root, coco_root)
+    if not coco_ready(coco_root, need):
         raise LaunchError(f"DOTA preparation finished but {coco_root} is incomplete.")
     log(f"DOTA ready at {coco_root} -> {tiles_root}")
+
+
+def dota_raw_dirs(args, split):
+    """(original images dir, original labels dir or None) for a DOTA split, for full-image scoring."""
+    raw_root = os.path.abspath(os.path.expanduser(args.data_dir))
+    if split == "test":
+        d = find_dota_test_images(raw_root)
+        if not d:
+            raise LaunchError(f"DOTA test images not found under {raw_root}.")
+        return d, None
+    found = find_dota_split(raw_root, split)
+    if not found:
+        raise LaunchError(f"Original DOTA {split} images/labels not found under {raw_root} "
+                          f"(needed to score full images). Pass --data-dir.")
+    return found
 
 
 def _tile_one(job):
@@ -1686,7 +1732,14 @@ def launch_training(args, state, notifier):
 # ─────────────────────────────────────────────────────────────────────────────
 # Evaluation only: --eval-split val|test (and --eval-after-train)
 # ─────────────────────────────────────────────────────────────────────────────
-SPLIT_NAMES = {"test": "VisDrone2019-DET test-dev (1,610 images)", "val": "VisDrone2019-DET val (548 images)"}
+SPLIT_NAMES = {
+    "visdrone": {"test": "VisDrone2019-DET test-dev (1,610 images)", "val": "VisDrone2019-DET val (548 images)"},
+    "dota1.0": {"test": "DOTA v1.0 test (937 images, Task 2 submission)", "val": "DOTA v1.0 val (458 images)"},
+}
+
+
+def split_name(args, split):
+    return SPLIT_NAMES[args.dataset][split]
 
 
 def resolve_work_dir(args, state):
@@ -1783,13 +1836,87 @@ RE_EVAL_PREVIEW = re.compile(r"\[EvalPreview\] (\{.*\})")
 
 def _progress_text(d):
     eta = f"{human_duration(d['eta_s'])}" if d.get("eta_s") is not None else "?"
-    return (f"Running AP50 {d['ap50']} | AP75 {d['ap75']} (all {d['done']} images so far, approx.)\n"
-            f"Last {d['window']} images @score thr: P {d['precision']} R {d['recall']} F1 {d['f1']} | "
+    u = d.get("unit", "images")
+    if d.get("ap50") is None:  # unlabeled split (DOTA test)
+        return (f"No public labels for this split: no running accuracy.\n"
+                f"Detections/{u[:-1]} (last {d['window']}): {d['dets_per_img']} | {d['img_per_s']} {u}/s | ETA {eta}")
+    return (f"Running AP50 {d['ap50']} | AP75 {d['ap75']} (all {d['done']} {u} so far, approx.)\n"
+            f"Last {d['window']} {u} @score thr: P {d['precision']} R {d['recall']} F1 {d['f1']} | "
             f"small-object recall {d['small_recall']}\n"
-            f"GT/img {d['gt_per_img']} | dets/img {d['dets_per_img']} | {d['img_per_s']} img/s | ETA {eta}")
+            f"GT/{u[:-1]} {d['gt_per_img']} | dets/{u[:-1]} {d['dets_per_img']} | {d['img_per_s']} {u}/s | ETA {eta}")
+
+
+def _stream_eval(cmd, args, state, notifier, split, summary):
+    """Run an evaluator, echo its output, turn its [EvalProgress] / [EvalPreview] lines into ntfy
+    (via ProgressSender), watch for stalls. Returns (rc, t0, mon, live); live is still open."""
+    log("Evaluating:\n  " + " ".join(cmd) + "\n  " + summary)
+    notifier.send(f"{LABEL} {split} evaluation started", summary, priority="low", tags=("mag",))
+    env = build_env(state)
+    env.update({"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": str(state["gpus"][0]),
+                "UAVDET_SKIP_BS_PROBE": "1", "PYTHONUNBUFFERED": "1"})
+    t0 = time.time()
+    mon = Monitor(args, notifier, 0, label=f"{LABEL} {split} eval")
+    live = ProgressSender(notifier, args.progress_min_interval, args.progress_priority)
+    pct = lambda d: f"{d['done']}/{d['total']} {d.get('unit', '')} ({100 * d['done'] / max(d['total'], 1):.0f}%)".replace("  ", " ")
+    proc = subprocess.Popen(cmd, cwd=REPO, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, bufsize=1, errors="replace", start_new_session=True)
+    state["proc"] = proc
+    stop = threading.Event()
+    threading.Thread(target=mon.watchdog, args=(proc, stop), daemon=True).start()
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        mon.tail.append(line.rstrip())
+        with mon.lock:
+            mon.last_output = time.time()
+        m = RE_EVAL_PROGRESS.search(line)
+        if m:
+            try:
+                d = json.loads(m.group(1))
+                acc = f" | AP50~{d['ap50']}" if d.get("ap50") is not None else f" | {d['dets_per_img']} dets/{d.get('unit', 'images')[:-1]}"
+                live.progress(f"{LABEL} {split} {pct(d)}{acc}", _progress_text(d))
+            except (ValueError, KeyError):
+                pass
+            continue
+        m = RE_EVAL_PREVIEW.search(line)
+        if m:
+            try:
+                d = json.loads(m.group(1))
+                if d.get("has_gt", True):
+                    msg = (f"{d['file']}: green = correct, red = false positive, orange = missed. "
+                           f"Running AP50 {d['ap50']}, last {d['window']} P {d['precision']} R {d['recall']}")
+                else:
+                    msg = f"{d['file']}: detections (no public labels for this split)"
+                live.image(f"{LABEL} {split} {d.get('unit', 'images')[:-1]} {pct(d)}", msg, d["path"])
+            except (ValueError, KeyError):
+                pass
+    rc = proc.wait()
+    stop.set()
+    state["proc"] = None
+    return rc, t0, mon, live
+
+
+def _eval_failed(notifier, live, mon, rc, t0, summary, split):
+    last_err = next((l for l in reversed(mon.tail) if re.search(r"Error|error:|Exception", l)),
+                    mon.tail[-1] if mon.tail else "no output")
+    live.close(timeout=30)
+    notifier.send(f"{LABEL} {split} evaluation FAILED",
+                  f"Exit code {rc} after {human_duration(time.time() - t0)}. {summary}\n"
+                  f"Last error: {last_err[-400:]}", priority="high", tags=("x",))
+    log(f"Evaluation failed (exit {rc}). Last error: {last_err}")
+    return rc or 1
+
+
+def _ckpt_label(ckpt):
+    return os.path.relpath(ckpt, REPO) if ckpt.startswith(REPO + os.sep) else ckpt
 
 
 def run_evaluation(args, state, notifier, split):
+    if args.dataset == "dota1.0":
+        return run_evaluation_dota(args, state, notifier, split)
+    return run_evaluation_visdrone(args, state, notifier, split)
+
+
+def run_evaluation_visdrone(args, state, notifier, split):
     """Evaluate one checkpoint on one VisDrone split with tools/deep_eval_visdrone.py, which scores
     every metric at maxDets=500 (the VisDrone / UAVDet Table 3 protocol), then push the numbers."""
     work_dir = resolve_work_dir(args, state)
@@ -1810,63 +1937,15 @@ def run_evaluation(args, state, notifier, split):
     suffix = ("" if args.density_score_at_test else "_nodensmul") + ("_tta" if args.tta else "")
     out_dir = os.path.join(work_dir, "deep_evaluation", split)
 
-    summary = (f"{SPLIT_NAMES[split]}, {mode}, {density}. Checkpoint {os.path.relpath(ckpt, REPO) if ckpt.startswith(REPO + os.sep) else ckpt}, "
+    summary = (f"{split_name(args, split)}, {mode}, {density}. Checkpoint {_ckpt_label(ckpt)}, "
                f"GPU {gpu} ({state.get('gpu_names', {}).get(str(gpu), 'GPU')}). Results: {out_dir}")
-    log("Evaluating:\n  " + " ".join(cmd) + "\n  " + summary)
-    notifier.send(f"{LABEL} {split} evaluation started", summary, priority="low", tags=("mag",))
-
-    env = build_env(state)
-    env.update({"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": str(gpu),
-                "UAVDET_SKIP_BS_PROBE": "1", "PYTHONUNBUFFERED": "1"})
-    t0 = time.time()
-    mon = Monitor(args, notifier, 0, label=f"{LABEL} {split} eval")
-    live = ProgressSender(notifier, args.progress_min_interval, args.progress_priority)
-    pct = lambda d: f"{d['done']}/{d['total']} ({100 * d['done'] / max(d['total'], 1):.0f}%)"
-    proc = subprocess.Popen(cmd, cwd=REPO, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True, bufsize=1, errors="replace", start_new_session=True)
-    state["proc"] = proc
-    stop = threading.Event()
-    threading.Thread(target=mon.watchdog, args=(proc, stop), daemon=True).start()
-    for line in proc.stdout:
-        sys.stdout.write(line)
-        mon.tail.append(line.rstrip())
-        with mon.lock:
-            mon.last_output = time.time()
-        m = RE_EVAL_PROGRESS.search(line)
-        if m:
-            try:
-                d = json.loads(m.group(1))
-                live.progress(f"{LABEL} {split} {pct(d)} | AP50~{d['ap50']}", _progress_text(d))
-            except (ValueError, KeyError):
-                pass
-            continue
-        m = RE_EVAL_PREVIEW.search(line)
-        if m:
-            try:
-                d = json.loads(m.group(1))
-                live.image(f"{LABEL} {split} image {pct(d)}",
-                           f"{d['file']}: green = correct, red = false positive, orange = missed. "
-                           f"Running AP50 {d['ap50']}, last {d['window']} imgs P {d['precision']} "
-                           f"R {d['recall']}", d["path"])
-            except (ValueError, KeyError):
-                pass
-    rc = proc.wait()
-    stop.set()
-    state["proc"] = None
+    rc, t0, mon, live = _stream_eval(cmd, args, state, notifier, split, summary)
     if state.get("stopping"):
         live.close(timeout=5)
         return rc
-
     report = os.path.join(out_dir, f"deep_analysis_{split}{suffix}.json")
     if rc != 0 or not os.path.isfile(report):
-        last_err = next((l for l in reversed(mon.tail) if re.search(r"Error|error:|Exception", l)),
-                        mon.tail[-1] if mon.tail else "no output")
-        live.close(timeout=30)
-        notifier.send(f"{LABEL} {split} evaluation FAILED",
-                      f"Exit code {rc} after {human_duration(time.time() - t0)}. {summary}\n"
-                      f"Last error: {last_err[-400:]}", priority="high", tags=("x",))
-        log(f"Evaluation failed (exit {rc}). Last error: {last_err}")
-        return rc or 1
+        return _eval_failed(notifier, live, mon, rc, t0, summary, split)
 
     with open(report) as f:
         rep_json = json.load(f)
@@ -1895,10 +1974,13 @@ def run_evaluation(args, state, notifier, split):
     if ext.get("speed"):
         sp = ext["speed"]
         table += f"\nSpeed {sp['fps']:.1f} FPS ({sp['ms_per_img']:.1f} ms/img, batch {sp['batch']}), {sp['peak_mem_gb']:.2f} GB"
-    log(f"{SPLIT_NAMES[split]}, {mode}:\n{table}\n  Paper numbers: {paper_file}\n"
+    rz = os.path.join(out_dir, f"results_visdrone_{split}{suffix}.zip")
+    if os.path.isfile(rz):
+        table += f"\nAll images + boxes + metrics: {rz} ({os.path.getsize(rz) / 1e6:.0f} MB)"
+    log(f"{split_name(args, split)}, {mode}:\n{table}\n  Paper numbers: {paper_file}\n"
         f"  Full report:   {report[:-5]}.txt")
     notifier.send(f"{LABEL} {split} | AP {paper['AP']:.1f}" + (" (TTA)" if args.tta else ""),
-                  f"{SPLIT_NAMES[split]}, {mode}, maxDets 500.\n{table}\n"
+                  f"{split_name(args, split)}, {mode}, maxDets 500.\n{table}\n"
                   f"Checkpoint: {os.path.basename(ckpt)}. Took {human_duration(time.time() - t0)}.\n"
                   f"Numbers: {paper_file}", priority="default", tags=("white_check_mark", "bar_chart"))
     plots = ext.get("plots") or {}
@@ -1909,8 +1991,77 @@ def run_evaluation(args, state, notifier, split):
               ("confusion matrix", os.path.join(out_dir, f"confusion_matrix_{split}{suffix}.png"), mode)]
     for name, path, msg in finals:
         if path and os.path.isfile(path):
-            notifier.send_file(f"{LABEL} {split} {name}", f"{SPLIT_NAMES[split]}: {msg}", path,
+            notifier.send_file(f"{LABEL} {split} {name}", f"{split_name(args, split)}: {msg}", path,
                                priority="low", tags=("framed_picture",))
+    return 0
+
+
+def run_evaluation_dota(args, state, notifier, split):
+    """DOTA v1.0 with tools/eval_dota.py: tiles -> merged full images. val is scored like the
+    official Task 2 server (VOC07 mAP50); test writes the Task 2 submission zip to upload."""
+    work_dir = resolve_work_dir(args, state)
+    ckpt = find_eval_checkpoint(args, state, work_dir)
+    gpu = state["gpus"][0]
+    raw_imgs, raw_lbls = dota_raw_dirs(args, split)
+    cmd = [venv_python(state["venv"]), "tools/eval_dota.py", "--config", os.path.join(REPO, args.config),
+           "--work-dir", work_dir, "--checkpoint", ckpt, "--split", split,
+           "--tiles-root", os.path.join(REPO, DATASETS["dota1.0"]["coco_root"]), "--raw-images", raw_imgs,
+           "--batch-size", str(args.batch_size or 8), "--progress-every", str(args.progress_every),
+           "--images-every", str(args.images_every), "--gallery", str(args.gallery)]
+    if raw_lbls:
+        cmd += ["--raw-labels", raw_lbls]
+    if args.density_score_at_test:
+        cmd.append("--density-mul")
+    tag = f"dota_{split}"
+    out_dir = os.path.join(work_dir, "deep_evaluation", tag)
+    summary = (f"{split_name(args, split)}, 1024 px tiles merged to full images. Checkpoint {_ckpt_label(ckpt)}, "
+               f"GPU {gpu}. Results: {out_dir}")
+    rc, t0, mon, live = _stream_eval(cmd, args, state, notifier, split, summary)
+    if state.get("stopping"):
+        live.close(timeout=5)
+        return rc
+    report = os.path.join(out_dir, f"{tag}_report.json")
+    if rc != 0 or not os.path.isfile(report):
+        return _eval_failed(notifier, live, mon, rc, t0, summary, split)
+    with open(report) as f:
+        r = json.load(f)
+    live.close()
+    log(f"Live progress: {live.sent} ntfy messages sent, {live.dropped} superseded by newer ones.")
+    params = r.get("params_m")
+    zips = f"Submission (upload, Task 2): {r['submission_zip']} ({r['submission_zip_mb']} MB)"
+    if r.get("results_zip"):
+        zips += f"\nAll images + boxes + metrics: {r['results_zip']} ({r['results_zip_mb']} MB)"
+    if split == "val":
+        paper = dict(mAP50=r["mAP50_voc07"], mAP50_allpoint=r["mAP50"], mAP75=r["mAP75_voc07"], mAP50_95=r["mAP50_95"],
+                     per_class_AP50={k: v["ap50_voc07"] for k, v in r["per_class"].items()})
+        op = r["operating_point"]
+        table = (f"mAP50 {r['mAP50_voc07']:.1f} (VOC07, devkit) | all-point {r['mAP50']:.1f}\n"
+                 f"mAP75 {r['mAP75_voc07']:.1f} | mAP50:95 {r['mAP50_95']:.1f}\n"
+                 f"@score {op['score_thr']:.2f}: P {op['precision']:.1f} R {op['recall']:.1f} F1 {op['f1']:.1f}\n"
+                 + " ".join(f"{k[:6]} {v['ap50_voc07']:.0f}" for k, v in r["per_class"].items()))
+        title = f"{LABEL} DOTA val | mAP50 {r['mAP50_voc07']:.1f}"
+    else:
+        paper = {}
+        table = (f"{r['images']} images, {r['detections']} boxes, {r['images_without_detections']} images without boxes.\n"
+                 f"Upload the submission zip to the DOTA server: DOTA-v1.0, Task 2 (horizontal boxes).")
+        title = f"{LABEL} DOTA test | submission ready"
+    if r.get("speed"):
+        sp = r["speed"]
+        table += f"\nSpeed {sp['fps']:.1f} tiles/s ({sp['ms_per_img']:.1f} ms/tile), {sp['peak_mem_gb']:.2f} GB"
+    paper_file = os.path.join(out_dir, f"paper_metrics_{tag}.json")
+    with open(paper_file, "w") as f:
+        json.dump(dict(split=split, checkpoint=ckpt, params_M=round(params, 2) if params else None,
+                       protocol=r["protocol"], submission_zip=r["submission_zip"],
+                       results_zip=r.get("results_zip"), **paper), f, indent=2)
+    log(f"{split_name(args, split)}:\n{table}\n{zips}\n  Numbers: {paper_file}")
+    notifier.send(title, f"{split_name(args, split)}.\n{table}\n{zips}\nCheckpoint {os.path.basename(ckpt)}. "
+                  f"Took {human_duration(time.time() - t0)}.", priority="default", tags=("white_check_mark", "bar_chart"))
+    plots = r.get("plots") or {}
+    for name, key, msg in [("detections", "gallery", "full images, tiles merged"),
+                           ("per-class AP", "per_class_ap", "AP50 per class (VOC07 and all-point)"),
+                           ("PR curves", "pr_curves", "precision-recall per class, IoU 0.5")]:
+        if plots.get(key) and os.path.isfile(plots[key]):
+            notifier.send_file(f"{LABEL} DOTA {split} {name}", msg, plots[key], priority="low", tags=("framed_picture",))
     return 0
 
 
@@ -1981,7 +2132,7 @@ def parse_args(argv=None):
     s.add_argument("--dry-run", action="store_true",
                    help="only run the checks and GPU selection and print the launch command")
 
-    e = p.add_argument_group("evaluation (VisDrone only; paper protocol, maxDets=500)")
+    e = p.add_argument_group("evaluation (VisDrone: COCO maxDets=500; DOTA: Task 2 HBB on merged full images)")
     e.add_argument("--eval-split", choices=["test", "val"], default=None,
                    help="don't train: evaluate a checkpoint on this split. test = VisDrone2019-DET "
                         "test-dev (1,610 images), the split other papers report")
@@ -1995,12 +2146,12 @@ def parse_args(argv=None):
                    help="boxes kept per image after merging the TTA views")
     e.add_argument("--progress-every", type=int, default=10,
                    help="ntfy progress with running metrics every N images (0 = off)")
-    e.add_argument("--images-every", type=int, default=100,
-                   help="ntfy an image with drawn boxes every N images (0 = off)")
-    e.add_argument("--gallery", type=int, default=16, help="detection images drawn after evaluation")
-    e.add_argument("--progress-min-interval", type=float, default=2.0,
-                   help="minimum seconds between progress pushes; faster updates are coalesced "
-                        "(ntfy.sh rate-limits bursts)")
+    e.add_argument("--images-every", type=int, default=None,
+                   help="ntfy an image with drawn boxes every N images, DOTA: tiles (default 100, DOTA 500; 0 = off)")
+    e.add_argument("--gallery", type=int, default=None, help="detection images drawn after evaluation (16, DOTA 12)")
+    e.add_argument("--progress-min-interval", type=float, default=None,
+                   help="minimum seconds between progress pushes (default 2, DOTA 10); faster updates "
+                        "are coalesced (ntfy.sh rate-limits bursts)")
     e.add_argument("--progress-priority", default="low", choices=sorted(Notifier.PRIORITY),
                    help="ntfy priority of progress messages and images ('low' = no sound)")
     e.add_argument("--density-score-at-test", action="store_true",
@@ -2023,9 +2174,15 @@ def parse_args(argv=None):
         if not args.work_dir:
             cfg_name = os.path.splitext(os.path.basename(args.config or DATASETS[args.dataset]["config"]))[0]
             args.work_dir = os.path.join(ROOT, "work_dirs", cfg_name)
-    if (args.eval_split or args.eval_after_train) and args.dataset != "visdrone":
-        p.error("--eval-split / --eval-after-train support --dataset visdrone only "
-                "(DOTA test labels are not public; its val tiles are scored during training)")
+    if args.tta and args.dataset != "visdrone":
+        p.error("--tta is VisDrone only")
+    dota = args.dataset == "dota1.0"
+    if args.images_every is None:
+        args.images_every = 500 if dota else 100  # DOTA counts tiles: ~5.3k val, ~10.8k test
+    if args.progress_min_interval is None:
+        args.progress_min_interval = 10.0 if dota else 2.0  # DOTA runs longer; stay under ntfy.sh limits
+    if args.gallery is None:
+        args.gallery = 12 if dota else 16
     if args.eval_split and args.eval_after_train:
         p.error("use either --eval-split (no training) or --eval-after-train, not both")
     if args.tta and not (args.eval_split or args.eval_after_train):
@@ -2129,7 +2286,7 @@ def main(argv=None):
     if args.dry_run:
         state.setdefault("gpu_names", {})
         if args.eval_split:
-            log(f"--dry-run: would evaluate on {SPLIT_NAMES[args.eval_split]} "
+            log(f"--dry-run: would evaluate on {split_name(args, args.eval_split)} "
                 f"({'TTA' if args.tta else 'single-scale'}) on GPU {state['gpus'][0]}")
         else:
             log(f"--dry-run: would train on GPUs {state['gpus']}"

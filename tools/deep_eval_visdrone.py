@@ -583,6 +583,7 @@ def evaluate_split(
     progress_every=10,
     images_every=100,
     gallery_n=16,
+    pack=False,
 ):
     repo_dir = osp.abspath(osp.join(osp.dirname(__file__), ".."))
     _, ann_file = ensure_visdrone_split_ready(repo_dir, split=split, custom_data_dir=data_dir)
@@ -717,6 +718,25 @@ def evaluate_split(
     extended["speed"] = speed
     print(f"[DeepEval] Detection images: {len(gallery_imgs)} in {osp.join(save_dir, f'detections_{tag}')}"
           f"{f', grid {gallery}' if gallery else ''}")
+
+    if pack:
+        # every image with its boxes drawn + predictions in the VisDrone txt format, zipped in main()
+        all_dir, txt_dir = osp.join(save_dir, f"all_images_{tag}"), osp.join(save_dir, f"predictions_txt_{tag}")
+        os.makedirs(txt_dir, exist_ok=True)
+        img_root = osp.join(repo_dir, "data", "coco", split_img_prefix)
+        jobs = []
+        for r in results:
+            pb, ps, pl, img_id, ip = eval_extras.preds_of(r)
+            ip = ip or gt_all.path(img_id, img_root)
+            name = osp.splitext(osp.basename(ip))[0]
+            with open(osp.join(txt_dir, name + ".txt"), "w") as f:  # x,y,w,h,score,category(1-10),-1,-1
+                for b, sc, lab in zip(pb, ps, pl):
+                    f.write(f"{b[0]:.1f},{b[1]:.1f},{b[2] - b[0]:.1f},{b[3] - b[1]:.1f},{sc:.4f},{int(lab) + 1},-1,-1\n")
+            gb, gl = gt_all.get(img_id)
+            jobs.append((ip, pb, ps, pl, gb, gl, gt_all.names, osp.join(all_dir, name + ".jpg"),
+                         [f"VisDrone {split} {tag} | {osp.basename(ip)}"], 1280))
+        print(f"[DeepEval] Drawing all {len(jobs)} images with boxes into {all_dir} ...", flush=True)
+        extended["pack"] = dict(images=all_dir, n_images=len(eval_extras.draw_all(jobs)), predictions_txt=txt_dir)
 
     # Also load previous (with density mul) metrics if we are running --no-density-mul and prev_pkl_path exists
     prev_global_m, prev_class_m, prev_norm_cm_030 = None, None, None
@@ -1037,6 +1057,9 @@ def main():
                         help="print an [EvalProgress] line with running metrics every N images (0 = off)")
     parser.add_argument("--images-every", type=int, default=100,
                         help="draw GT vs predictions for every Nth image during inference (0 = off)")
+    parser.add_argument("--zip-results", action="store_true",
+                        help="also pack val (test is packed by default): all images with boxes + predictions + metrics")
+    parser.add_argument("--no-zip", action="store_true", help="don't pack the test results into a zip")
     parser.add_argument("--gallery", type=int, default=16,
                         help="detection images drawn after evaluation (densest quarter + evenly spaced)")
     parser.add_argument(
@@ -1074,8 +1097,20 @@ def main():
             progress_every=args.progress_every,
             images_every=args.images_every,
             gallery_n=args.gallery,
+            pack=args.zip_results or (sp == "test" and not args.no_zip),
         )
         generate_deep_analysis_report(eval_data, sp_dir)
+        pk = (eval_data.get("extended") or {}).get("pack")
+        if pk:
+            sfx = eval_data["suffix"]
+            ext = eval_data["extended"]
+            entries = [(pk["images"], "images_with_boxes"), (pk["predictions_txt"], "predictions_visdrone_txt"),
+                       (osp.join(sp_dir, f"deep_analysis_{sp}{sfx}.txt"), f"metrics_{sp}{sfx}.txt"),
+                       (osp.join(sp_dir, f"deep_analysis_{sp}{sfx}.json"), f"metrics_{sp}{sfx}.json")]
+            entries += [(v, "plots/" + osp.basename(v)) for v in (ext.get("plots") or {}).values() if v]
+            entries += [(p, "plots/" + osp.basename(p)) for p in glob.glob(osp.join(sp_dir, f"confusion_matrix_{sp}{sfx}*.png"))]
+            zp, n = eval_extras.zip_results(osp.join(sp_dir, f"results_visdrone_{sp}{sfx}.zip"), entries)
+            print(f"[DeepEval] Results zip: {zp} ({n} files, {osp.getsize(zp) / 1e6:.0f} MB)", flush=True)
 
 
 if __name__ == "__main__":
