@@ -73,6 +73,9 @@ def run_inference(args, save_dir, pkl_path, ann_file, img_dir, n_tiles):
         cfg.model.bbox_head.use_density_at_test = False
     root = args.tiles_root.rstrip("/") + "/"
     cfg.test_dataloader.batch_size = args.batch_size
+    if args.workers is not None:  # small /dev/shm: fewer (or no) worker processes
+        cfg.test_dataloader.num_workers = args.workers
+        cfg.test_dataloader.persistent_workers = args.workers > 0
     cfg.test_dataloader.dataset.data_root = root
     cfg.test_dataloader.dataset.ann_file = f"annotations/instances_{args.split}.json"
     cfg.test_dataloader.dataset.data_prefix = dict(img=f"{args.split}/")
@@ -152,6 +155,7 @@ def main():
     ap.add_argument("--raw-images", required=True, help="original (untiled) images of the split")
     ap.add_argument("--raw-labels", default=None, help="original DOTA labelTxt files (val only)")
     ap.add_argument("--batch-size", type=int, default=8)
+    ap.add_argument("--workers", type=int, default=None, help="DataLoader workers (0 = load in the main process)")
     ap.add_argument("--merge-nms", type=float, default=0.3, help="IoU of the per-class NMS that merges tiles")
     ap.add_argument("--min-score", type=float, default=0.001, help="lowest score kept in merge and submission")
     ap.add_argument("--score-thr", type=float, default=0.3, help="operating point for P/R/F1 and the images")

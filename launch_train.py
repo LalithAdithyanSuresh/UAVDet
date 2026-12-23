@@ -903,25 +903,42 @@ def find_visdrone_split(root, split):
     return None
 
 
-def download(url, dest):
+def download(url, dest, attempts=8):
+    """Download with retries; a dropped connection resumes from the bytes already on disk."""
     tmp = dest + ".part"
     log(f"Downloading {url}")
-    with urllib.request.urlopen(url, timeout=60) as r, open(tmp, "wb") as f:
-        total = int(r.headers.get("Content-Length", 0))
-        done, last = 0, time.time()
-        while True:
-            chunk = r.read(1 << 20)
-            if not chunk:
-                break
-            f.write(chunk)
-            done += len(chunk)
-            if time.time() - last > 10:
-                pct = f" ({100 * done / total:.0f}%)" if total else ""
-                log(f"  {done / 1e6:.0f} MB{pct}")
+    total = 0
+    for attempt in range(1, attempts + 1):
+        done = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+        req = urllib.request.Request(url, headers={"Range": f"bytes={done}-"} if done else {})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                if done and r.status != 206:  # server ignored Range: start over
+                    done = 0
+                length = int(r.headers.get("Content-Length", 0))
+                total = done + length if length else total
                 last = time.time()
-    if total and done != total:
-        raise LaunchError(f"Download of {url} was truncated ({done}/{total} bytes).")
-    os.replace(tmp, dest)
+                with open(tmp, "ab" if done else "wb") as f:
+                    while True:
+                        chunk = r.read(1 << 20)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        done += len(chunk)
+                        if time.time() - last > 10:
+                            pct = f" ({100 * done / total:.0f}%)" if total else ""
+                            log(f"  {done / 1e6:.0f} MB{pct}")
+                            last = time.time()
+            if total and done < total:
+                raise OSError(f"connection closed at {done}/{total} bytes")
+            os.replace(tmp, dest)
+            return
+        except (OSError, urllib.error.URLError) as e:
+            if attempt == attempts:
+                raise LaunchError(f"Download of {url} failed after {attempts} attempts: {e}")
+            wait = min(60, 5 * attempt)
+            log(f"  download interrupted ({e}); resuming in {wait}s (attempt {attempt + 1}/{attempts})")
+            time.sleep(wait)
 
 
 def prepare_dataset(args, state):
@@ -1906,6 +1923,19 @@ def _eval_failed(notifier, live, mon, rc, t0, summary, split):
     return rc or 1
 
 
+def eval_workers(args, state, img_px, bs):
+    """DataLoader workers for evaluation: each keeps ~2 batches of uint8 images in /dev/shm."""
+    if args.workers is not None:
+        return args.workers
+    shm = state.get("shm_bytes", 0)
+    per_worker = 2 * bs * img_px * img_px * 3 * 2  # 2 prefetched batches, x2 margin
+    w = 4 if not shm else max(0, min(4, int(shm * 0.5 // per_worker)))
+    if w < 4:
+        log(f"/dev/shm is {shm / 1024 ** 2:.0f} MB -> {w} DataLoader worker(s) for evaluation"
+            f"{' (images load in the main process)' if w == 0 else ''}.")
+    return w
+
+
 def _ckpt_label(ckpt):
     return os.path.relpath(ckpt, REPO) if ckpt.startswith(REPO + os.sep) else ckpt
 
@@ -1933,7 +1963,7 @@ def run_evaluation_visdrone(args, state, notifier, split):
     if args.tta:
         cmd += ["--tta", "--tta-max-dets", str(args.tta_max_dets)]
     cmd += ["--progress-every", str(args.progress_every), "--images-every", str(args.images_every),
-            "--gallery", str(args.gallery)]
+            "--gallery", str(args.gallery), "--workers", str(eval_workers(args, state, 640, bs))]
     suffix = ("" if args.density_score_at_test else "_nodensmul") + ("_tta" if args.tta else "")
     out_dir = os.path.join(work_dir, "deep_evaluation", split)
 
@@ -2007,7 +2037,8 @@ def run_evaluation_dota(args, state, notifier, split):
            "--work-dir", work_dir, "--checkpoint", ckpt, "--split", split,
            "--tiles-root", os.path.join(REPO, DATASETS["dota1.0"]["coco_root"]), "--raw-images", raw_imgs,
            "--batch-size", str(args.batch_size or 8), "--progress-every", str(args.progress_every),
-           "--images-every", str(args.images_every), "--gallery", str(args.gallery)]
+           "--images-every", str(args.images_every), "--gallery", str(args.gallery),
+           "--workers", str(eval_workers(args, state, 1024, args.batch_size or 8))]
     if raw_lbls:
         cmd += ["--raw-labels", raw_lbls]
     if args.density_score_at_test:

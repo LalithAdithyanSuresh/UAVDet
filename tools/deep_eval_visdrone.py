@@ -584,6 +584,7 @@ def evaluate_split(
     images_every=100,
     gallery_n=16,
     pack=False,
+    workers=None,
 ):
     repo_dir = osp.abspath(osp.join(osp.dirname(__file__), ".."))
     _, ann_file = ensure_visdrone_split_ready(repo_dir, split=split, custom_data_dir=data_dir)
@@ -606,6 +607,9 @@ def evaluate_split(
     split_ann_rel = "annotations/instances_test2017.json" if split == "test" else "annotations/instances_val2017.json"
 
     cfg.test_dataloader.batch_size = batch_size
+    if workers is not None:  # small /dev/shm: fewer (or no) worker processes
+        cfg.test_dataloader.num_workers = workers
+        cfg.test_dataloader.persistent_workers = workers > 0
     cfg.test_dataloader.dataset.data_root = "data/coco/"
     cfg.test_dataloader.dataset.ann_file = split_ann_rel
     cfg.test_dataloader.dataset.data_prefix = dict(img=split_img_prefix)
@@ -1059,6 +1063,7 @@ def main():
                         help="draw GT vs predictions for every Nth image during inference (0 = off)")
     parser.add_argument("--zip-results", action="store_true",
                         help="also pack val (test is packed by default): all images with boxes + predictions + metrics")
+    parser.add_argument("--workers", type=int, default=None, help="DataLoader workers (0 = main process)")
     parser.add_argument("--no-zip", action="store_true", help="don't pack the test results into a zip")
     parser.add_argument("--gallery", type=int, default=16,
                         help="detection images drawn after evaluation (densest quarter + evenly spaced)")
@@ -1097,6 +1102,7 @@ def main():
             progress_every=args.progress_every,
             images_every=args.images_every,
             gallery_n=args.gallery,
+            workers=args.workers,
             pack=args.zip_results or (sp == "test" and not args.no_zip),
         )
         generate_deep_analysis_report(eval_data, sp_dir)
