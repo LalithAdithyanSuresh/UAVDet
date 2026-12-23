@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UAVDet live dashboard</title>
+<!--
+  Live dashboard for the ntfy notifications sent by launch_train.py (training epochs and
+  evaluation progress). Open this file in a browser: it subscribes to the topic itself
+  (ntfy server-sent events), replays recent history, and updates live. No server needed.
+  URL options: ntfy_dashboard.html?topic=UAVDET-TRAIN-2026&server=https://ntfy.sh&since=12h
+-->
+<style>
+.viz-root {
+  color-scheme: light;
+  --page: #f6f6f4; --surface-1: #ffffff; --border: #e3e3e0; --grid: #ececea;
+  --text-primary: #191919; --text-secondary: #666666;
+  --series-1: #257de0; --series-2: #f47230; --series-3: #00b894;
+  --good: #008a17; --critical: #d03b3b; --warn: #b77b00;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root {
+    color-scheme: dark;
+    --page: #111111; --surface-1: #191919; --border: #2c2c2c; --grid: #262626;
+    --text-primary: #efefef; --text-secondary: #9c9c9c;
+    --series-1: #338ced; --series-2: #e76624; --series-3: #00a888;
+    --good: #0aac23; --critical: #eb6263; --warn: #d28e05;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+.viz-root { background: var(--page); color: var(--text-primary); min-height: 100vh;
+  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; padding: 20px 24px 40px; }
+h1 { font-size: 18px; margin: 0; font-weight: 600; }
+h2 { font-size: 13px; margin: 0 0 8px; font-weight: 600; color: var(--text-secondary); text-transform: uppercase; letter-spacing: .04em; }
+.bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 16px; }
+.bar .grow { flex: 1; }
+input, select, button { font: inherit; color: var(--text-primary); background: var(--surface-1);
+  border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; }
+button { cursor: pointer; }
+.status { font-size: 13px; color: var(--text-secondary); display: flex; align-items: center; gap: 6px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-secondary); }
+.dot.on { background: var(--good); } .dot.off { background: var(--critical); }
+.card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 12px; }
+.tile .k { font-size: 12px; color: var(--text-secondary); }
+.tile .v { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; margin-top: 2px; }
+.tile .s { font-size: 12px; color: var(--text-secondary); }
+.progress { height: 6px; background: var(--grid); border-radius: 3px; margin-top: 8px; overflow: hidden; }
+.progress > div { height: 100%; background: var(--series-1); border-radius: 3px; transition: width .4s; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 12px; margin-bottom: 12px; }
+.legend { display: flex; gap: 14px; font-size: 12px; color: var(--text-secondary); margin: -2px 0 6px; }
+.legend i { display: inline-block; width: 14px; height: 2px; vertical-align: middle; margin-right: 5px; border-radius: 1px; }
+svg { display: block; width: 100%; height: 230px; overflow: visible; }
+svg text { fill: var(--text-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
+.empty { color: var(--text-secondary); font-size: 13px; padding: 40px 0; text-align: center; }
+.tip { position: fixed; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border);
+  border-radius: 6px; padding: 6px 9px; font-size: 12px; box-shadow: 0 4px 14px rgba(0,0,0,.12); display: none; z-index: 9; }
+.tip b { font-weight: 600; }
+.imgs { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; max-height: 420px; overflow: auto; align-content: start; }
+.imgs a { display: block; text-decoration: none; color: var(--text-secondary); font-size: 12px; }
+.imgs img { width: 100%; border-radius: 6px; border: 1px solid var(--border); display: block; background: var(--grid); }
+pre { white-space: pre-wrap; margin: 0; font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+td, th { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--grid); vertical-align: top; }
+th { color: var(--text-secondary); font-weight: 600; }
+td.num { font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--text-secondary); }
+.badge { font-size: 11px; padding: 1px 6px; border-radius: 9px; border: 1px solid var(--border); color: var(--text-secondary); }
+.badge.fail { color: var(--critical); border-color: var(--critical); }
+.badge.done { color: var(--good); border-color: var(--good); }
+.log { max-height: 320px; overflow: auto; }
+.section { margin-bottom: 12px; }
+</style>
+</head>
+<body>
+<div class="viz-root">
+  <div class="bar">
+    <h1>UAVDet live dashboard</h1>
+    <span class="grow"></span>
+    <label class="status">Topic <input id="topic" size="20"></label>
+    <label class="status">History <select id="since">
+      <option value="1h">1 h</option><option value="6h">6 h</option><option value="12h">12 h</option>
+      <option value="24h">24 h</option><option value="all">all kept</option></select></label>
+    <button id="connect">Connect</button>
+    <span class="status"><span class="dot" id="dot"></span><span id="conn">not connected</span></span>
+  </div>
+  <div class="bar">
+    <label class="status">Run <select id="run"></select></label>
+    <span class="status" id="runinfo"></span>
+  </div>
+
+  <div class="tiles" id="tiles"></div>
+  <div class="grid" id="charts"></div>
+  <div class="grid">
+    <div class="card"><h2>Latest result</h2><pre id="result" class="empty">No result yet for this run.</pre></div>
+    <div class="card"><h2>Images</h2><div class="imgs" id="imgs"><div class="empty">No images yet.</div></div></div>
+  </div>
+  <div class="card section"><h2>Messages (this run)</h2><div class="log"><table id="log"><thead>
+    <tr><th>Time</th><th>Title</th><th>Message</th></tr></thead><tbody></tbody></table></div></div>
+</div>
+<div class="tip" id="tip"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const qs = new URLSearchParams(location.search);
+const SERVER = (qs.get("server") || "https://ntfy.sh").replace(/\/$/, "");
+$("topic").value = qs.get("topic") || localStorage.getItem("uavdet_topic") || "UAVDET-TRAIN-2026";
+$("since").value = qs.get("since") || "12h";
+
+let es = null, seen = new Set(), runs = [], current = null, follow = true;
+
+// ---------------------------------------------------------------- parsing
+const num = (re, s) => { const m = s.match(re); return m ? parseFloat(m[1]) : null; };
+function parse(msg) {
+  let title = msg.title || "", host = "";
+  const hm = title.match(/^\[([^\]]+)\]\s*/);
+  if (hm) { host = hm[1]; title = title.slice(hm[0].length); }
+  const body = msg.message || "";
+  const p = { id: msg.id, t: msg.time * 1000, host, title, body, att: msg.attachment || null, kind: "info" };
+  let m;
+  if ((m = title.match(/\b(test|val) (\d+)\/(\d+)\s*(images|tiles)?\s*\((\d+)%\)/))) {
+    Object.assign(p, { kind: "progress", split: m[1], done: +m[2], total: +m[3], unit: m[4] || "images",
+      ap50: num(/Running AP50 ([\d.]+)/, body), ap75: num(/AP75 ([\d.]+)/, body),
+      prec: num(/\bP ([\d.]+) R/, body), rec: num(/\bR ([\d.]+) F1/, body), f1: num(/F1 ([\d.]+)/, body),
+      small: num(/small-object recall ([\d.]+)/, body), ips: num(/([\d.]+) (?:images|tiles)\/s/, body),
+      dets: num(/(?:dets\/(?:image|tile)|Detections\/(?:image|tile)[^:]*:) ([\d.]+)/, body),
+      eta: (body.match(/ETA (.+)$/m) || [])[1] || null });
+    if (p.att) p.kind = "image";
+  } else if ((m = title.match(/\b(test|val) evaluation started/))) {
+    Object.assign(p, { kind: "start", split: m[1], mode: "eval" });
+  } else if (/training started/.test(title)) {
+    Object.assign(p, { kind: "start", mode: "train" });
+  } else if ((m = title.match(/epoch (\d+)\/(\d+)(?: \| mAP ([\d.]+))?/))) {
+    Object.assign(p, { kind: "epoch", epoch: +m[1], total: +m[2], map: m[3] ? +m[3] : null,
+      loss: num(/Train loss: ([\d.]+)/, body), eta: (body.match(/ETA: (.+)$/m) || [])[1] || null });
+  } else if (/FAILED|stuck|stopped/.test(title)) {
+    p.kind = "fail";
+  } else if (/\| (AP|mAP50) [\d.]+|submission ready|training finished/.test(title)) {
+    p.kind = "result";
+  }
+  if (p.att && p.kind !== "image") p.kind = p.kind === "info" ? "image" : p.kind;
+  return p;
+}
+
+// a run = consecutive messages from one host, opened by a "started" message
+function addMessage(p) {
+  let run = null;
+  if (p.kind === "start") {
+    run = { key: `${p.host || "?"} · ${p.mode === "train" ? "training" : p.split + " eval"} · ${fmtTime(p.t)}`,
+            host: p.host, mode: p.mode, split: p.split, t0: p.t, msgs: [] };
+    runs.push(run);
+  } else {
+    const mode = p.kind === "epoch" || /training/.test(p.title) ? "train" : "eval";
+    for (let i = runs.length - 1; i >= 0; i--) {
+      const r = runs[i];
+      if (r.host === p.host && r.mode === mode && (mode === "train" || !p.split || !r.split || r.split === p.split)) { run = r; break; }
+    }
+    if (!run) {
+      run = { key: `${p.host || "?"} · ${mode === "train" ? "training" : (p.split || "") + " eval"} · ${fmtTime(p.t)}`,
+              host: p.host, mode, split: p.split, t0: p.t, msgs: [] };
+      runs.push(run);
+    }
+  }
+  run.msgs.push(p);
+  run.last = p.t;
+  return run;
+}
+
+// ---------------------------------------------------------------- connection
+function connect() {
+  const topic = $("topic").value.trim();
+  if (!topic) return;
+  localStorage.setItem("uavdet_topic", topic);
+  if (es) es.close();
+  seen = new Set(); runs = []; current = null; follow = true;
+  render();
+  status("connecting...", "");
+  es = new EventSource(`${SERVER}/${encodeURIComponent(topic)}/sse?since=${$("since").value}`);
+  es.onopen = () => status(`live · ${SERVER.replace(/^https?:\/\//, "")}/${topic}`, "on");
+  es.onerror = () => status("disconnected, retrying...", "off");
+  let pending = false;
+  es.onmessage = ev => {
+    let d; try { d = JSON.parse(ev.data); } catch { return; }
+    if (d.event !== "message" || seen.has(d.id)) return;
+    seen.add(d.id);
+    const run = addMessage(parse(d));
+    if (follow) current = run;
+    if (!pending) { pending = true; requestAnimationFrame(() => { pending = false; render(); }); }
+  };
+}
+function status(text, cls) { $("conn").textContent = text; $("dot").className = "dot " + cls; }
+$("connect").onclick = connect;
+$("run").onchange = () => {
+  current = runs.find(r => r.key === $("run").value) || null;
+  follow = current === runs[runs.length - 1];
+  render();
+};
+
+// ---------------------------------------------------------------- rendering
+const fmtTime = t => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+const fmtFull = t => new Date(t).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const f1d = v => v == null ? "–" : (+v).toFixed(1);
+
+function render() {
+  chartData = [];
+  const sel = $("run");
+  sel.innerHTML = runs.length ? runs.slice().reverse().map(r =>
+    `<option value="${esc(r.key)}"${r === current ? " selected" : ""}>${esc(r.key)} (${r.msgs.length})</option>`).join("")
+    : "<option>waiting for messages...</option>";
+  const r = current;
+  if (!r) { $("tiles").innerHTML = ""; $("charts").innerHTML = `<div class="card empty">No messages on this topic in the chosen history window yet. They appear here live.</div>`;
+    $("runinfo").textContent = ""; $("log").tBodies[0].innerHTML = ""; return; }
+  const failed = r.msgs.some(m => m.kind === "fail"), done = r.msgs.some(m => m.kind === "result");
+  $("runinfo").innerHTML = `${done ? '<span class="badge done">finished</span>' : failed ? '<span class="badge fail">failed / stopped</span>' : '<span class="badge">running</span>'}
+    &nbsp;last message ${fmtFull(r.last)}`;
+  (r.mode === "train" ? renderTrain : renderEval)(r);
+  const res = [...r.msgs].reverse().find(m => m.kind === "result" || m.kind === "fail");
+  $("result").className = res ? "" : "empty";
+  $("result").textContent = res ? `${res.title}\n\n${res.body}` : "No result yet for this run.";
+  const imgs = r.msgs.filter(m => m.att && m.att.url).reverse().slice(0, 24);
+  $("imgs").innerHTML = imgs.length ? imgs.map(m => `<a href="${esc(m.att.url)}" target="_blank" rel="noopener">
+      <img loading="lazy" src="${esc(m.att.url)}" alt="${esc(m.title)}" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'empty',textContent:'attachment expired'}))">
+      ${esc(m.title)}</a>`).join("") : '<div class="empty">No images yet.</div>';
+  $("log").tBodies[0].innerHTML = r.msgs.slice().reverse().slice(0, 300).map(m =>
+    `<tr><td class="num">${fmtTime(m.t)}</td><td>${esc(m.title)}</td><td>${esc(m.body).slice(0, 400).replace(/\n/g, "<br>")}</td></tr>`).join("");
+}
+
+function tile(k, v, s, pct) {
+  return `<div class="card tile"><div class="k">${k}</div><div class="v">${v}</div>${s ? `<div class="s">${s}</div>` : ""}
+    ${pct != null ? `<div class="progress"><div style="width:${Math.min(100, pct)}%"></div></div>` : ""}</div>`;
+}
+
+function renderEval(r) {
+  const pr = r.msgs.filter(m => m.kind === "progress" || (m.kind === "image" && m.done != null)).sort((a, b) => a.done - b.done);
+  const last = pr[pr.length - 1];
+  const unit = last ? last.unit : "images";
+  const labeled = pr.some(m => m.ap50 != null);
+  const done = r.msgs.some(m => m.kind === "result");
+  const pct = last ? 100 * last.done / last.total : (done ? 100 : 0);
+  $("tiles").innerHTML =
+    tile(`Progress (${r.split || ""})`, last ? `${Math.round(pct)}%` : (done ? "100%" : "–"),
+         last ? `${last.done.toLocaleString()} / ${last.total.toLocaleString()} ${unit}` : "", pct) +
+    (labeled ? tile("Running AP50", f1d(last && last.ap50), `AP75 ${f1d(last && last.ap75)} · approx., all ${unit} so far`)
+             : tile(`Detections / ${unit.slice(0, -1)}`, f1d(last && last.dets), "no public labels: no accuracy")) +
+    (labeled ? tile("Precision · Recall · F1", `${f1d(last && last.f1)}`, `P ${f1d(last && last.prec)} · R ${f1d(last && last.rec)} · F1, last 100 ${unit}`) : "") +
+    tile("Speed", last && last.ips != null ? `${f1d(last.ips)}` : "–", `${unit}/s · ETA ${last && last.eta ? esc(last.eta) : "–"}`);
+  const charts = [];
+  if (labeled) {
+    charts.push(chartCard("Running AP (approx., all " + unit + " so far)", pr, "done", [
+      { key: "ap50", name: "AP50", c: "--series-1" }, { key: "ap75", name: "AP75", c: "--series-2" }], unit, "%"));
+    charts.push(chartCard("Rolling precision / recall / F1 (last 100 " + unit + ")", pr, "done", [
+      { key: "prec", name: "Precision", c: "--series-1" }, { key: "rec", name: "Recall", c: "--series-2" },
+      { key: "f1", name: "F1", c: "--series-3" }], unit, "%"));
+  } else {
+    charts.push(chartCard(`Detections per ${unit.slice(0, -1)} (last 100)`, pr, "done", [{ key: "dets", name: "dets", c: "--series-1" }], unit, ""));
+  }
+  charts.push(chartCard(`Throughput (${unit}/s)`, pr, "done", [{ key: "ips", name: `${unit}/s`, c: "--series-1" }], unit, ""));
+  $("charts").innerHTML = charts.join("");
+  bindCharts();
+}
+
+function renderTrain(r) {
+  const ep = r.msgs.filter(m => m.kind === "epoch").sort((a, b) => a.epoch - b.epoch);
+  const last = ep[ep.length - 1];
+  const best = ep.filter(m => m.map != null).reduce((b, m) => (!b || m.map > b.map ? m : b), null);
+  const pct = last ? 100 * last.epoch / last.total : 0;
+  $("tiles").innerHTML =
+    tile("Epoch", last ? `${last.epoch}/${last.total}` : "–", last ? `${Math.round(pct)}% done` : "", pct) +
+    tile("Last val mAP", best ? f1d([...ep].reverse().find(m => m.map != null).map) : "–", best ? `best ${f1d(best.map)} @ epoch ${best.epoch}` : "no validation yet") +
+    tile("Train loss", last && last.loss != null ? last.loss.toFixed(3) : "–", "latest epoch") +
+    tile("ETA", last && last.eta ? esc(last.eta.split(" (")[0]) : "–", last && last.eta && last.eta.includes("(") ? esc(last.eta.split("(")[1].replace(")", "")) : "");
+  $("charts").innerHTML =
+    chartCard("Validation mAP per epoch (training log protocol)", ep.filter(m => m.map != null), "epoch", [{ key: "map", name: "mAP", c: "--series-1" }], "epoch", "") +
+    chartCard("Train loss per epoch", ep.filter(m => m.loss != null), "epoch", [{ key: "loss", name: "loss", c: "--series-2" }], "epoch", "");
+  bindCharts();
+}
+
+// ---------------------------------------------------------------- SVG line chart with crosshair + tooltip
+let chartData = [];
+function chartCard(title, rows, xk, series, xunit, yunit) {
+  const id = chartData.length;
+  const pts = rows.filter(r => r[xk] != null);
+  chartData.push({ rows: pts, xk, series, xunit, yunit });
+  const legend = series.length > 1 ? `<div class="legend">${series.map(s => `<span><i style="background:var(${s.c})"></i>${s.name}</span>`).join("")}</div>` : "";
+  if (pts.filter(r => series.some(s => r[s.key] != null)).length < 1)
+    return `<div class="card"><h2>${title}</h2>${legend}<div class="empty">Waiting for data...</div></div>`;
+  return `<div class="card"><h2>${title}</h2>${legend}<svg data-chart="${id}"></svg></div>`;
+}
+function niceMax(v) { if (v <= 0) return 1; const p = Math.pow(10, Math.floor(Math.log10(v))); const n = v / p;
+  return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * p; }
+function drawChart(svg) {
+  const d = chartData[+svg.dataset.chart]; if (!d) return;
+  const W = svg.clientWidth || 500, H = 230, L = 44, R = 14, T = 10, B = 26;
+  const xs = d.rows.map(r => r[d.xk]);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs, x0 + 1);
+  const vals = d.rows.flatMap(r => d.series.map(s => r[s.key])).filter(v => v != null);
+  const y1 = d.yunit === "%" ? Math.min(100, niceMax(Math.max(...vals) * 1.1)) : niceMax(Math.max(...vals) * 1.1);
+  const X = v => L + (W - L - R) * (v - x0) / (x1 - x0), Y = v => T + (H - T - B) * (1 - v / y1);
+  let g = "";
+  for (let i = 0; i <= 4; i++) { const v = y1 * i / 4, y = Y(v);
+    g += `<line x1="${L}" x2="${W - R}" y1="${y}" y2="${y}" stroke="var(--grid)" stroke-width="1"/>
+          <text x="${L - 6}" y="${y + 4}" text-anchor="end">${+v.toFixed(2)}${d.yunit}</text>`; }
+  for (let i = 0; i <= 4; i++) { const v = x0 + (x1 - x0) * i / 4;
+    g += `<text x="${X(v)}" y="${H - 6}" text-anchor="${i === 0 ? "start" : i === 4 ? "end" : "middle"}">${Math.round(v).toLocaleString()}${i === 4 ? " " + d.xunit : ""}</text>`; }
+  for (const s of d.series) {
+    const p = d.rows.filter(r => r[s.key] != null);
+    if (!p.length) continue;
+    g += `<path d="${p.map((r, i) => `${i ? "L" : "M"}${X(r[d.xk]).toFixed(1)},${Y(r[s.key]).toFixed(1)}`).join("")}"
+           fill="none" stroke="var(${s.c})" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+    const e = p[p.length - 1];
+    g += `<circle cx="${X(e[d.xk])}" cy="${Y(e[s.key])}" r="4" fill="var(${s.c})" stroke="var(--surface-1)" stroke-width="2"/>`;
+  }
+  g += `<line class="xh" y1="${T}" y2="${H - B}" stroke="var(--text-secondary)" stroke-width="1" stroke-dasharray="3 3" visibility="hidden"/>
+        <rect x="${L}" y="${T}" width="${W - L - R}" height="${H - T - B}" fill="transparent"/>`;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.innerHTML = g;
+  const xh = svg.querySelector(".xh"), tip = $("tip");
+  svg.onmousemove = ev => {
+    const bb = svg.getBoundingClientRect(), mx = (ev.clientX - bb.left) * W / bb.width;
+    let best = d.rows[0];
+    for (const r of d.rows) if (Math.abs(X(r[d.xk]) - mx) < Math.abs(X(best[d.xk]) - mx)) best = r;
+    const x = X(best[d.xk]);
+    xh.setAttribute("x1", x); xh.setAttribute("x2", x); xh.setAttribute("visibility", "visible");
+    tip.innerHTML = `<b>${best[d.xk].toLocaleString()} ${d.xunit}</b> · ${fmtTime(best.t)}<br>` + d.series.map(s =>
+      `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:var(${s.c});margin-right:5px"></span>${s.name} <b>${best[s.key] == null ? "–" : (+best[s.key]).toFixed(d.yunit === "%" ? 1 : 3).replace(/\.?0+$/, "")}${d.yunit}</b>`).join("<br>");
+    tip.style.display = "block";
+    const tx = ev.clientX + 14, ty = ev.clientY + 12;
+    tip.style.left = Math.min(tx, innerWidth - tip.offsetWidth - 8) + "px"; tip.style.top = ty + "px";
+  };
+  svg.onmouseleave = () => { xh.setAttribute("visibility", "hidden"); tip.style.display = "none"; };
+}
+function bindCharts() { document.querySelectorAll("svg[data-chart]").forEach(drawChart); }
+addEventListener("resize", () => document.querySelectorAll("svg[data-chart]").forEach(drawChart));
+connect();
+</script>
+</body>
+</html>
