@@ -153,6 +153,38 @@ python3 launch_train.py --dataset dota1.0 --eval-split test --data-root /home/jo
 - **Output:** `<work_dir>/deep_evaluation/dota_<split>/`: `dota_<split>_report.{txt,json}`,
   `paper_metrics_dota_<split>.json`, per-class AP and PR plots, a gallery.
 
+## DOTA v1.0 stage-2 fine-tuning
+
+Continues the finished 100-epoch DOTA model with the recipe that worked on VisDrone (`uavdet_finetune_stage2.py`):
+
+- **Clean images:** no Mosaic or MixUp from the first iteration.
+- **Low learning rate:** AdamW 3e-4, 500-iteration warm-up, then cosine decay to 1e-6, over 20 epochs.
+- **Class-balanced sampling:** tiles with rare classes (helicopter, soccer-ball field, roundabout, ...) are repeated up to about sqrt(0.1 / class frequency) times per epoch. One epoch is therefore longer than in the 100-epoch run.
+
+There are two configs:
+
+| Config | Trains on | Use it for |
+|---|---|---|
+| `configs/uavdet/uavdet_dota_finetune_stage2.py` | train | val numbers for the paper (val stays held out) |
+| `configs/uavdet/uavdet_dota_finetune_stage2_trainval.py` | train + val | the test-server submission, as Mask OBB and most Task 2 entries do. Its val score is not held out |
+
+Each starts from the 100-epoch checkpoint and evaluates when it finishes (1 GPU, batch 8, a weight update every 2 batches = effective batch 16, as in the VisDrone stage 2):
+
+    R=/home/jovyan/work/UAVDet-data; CK=$(cat $R/work_dirs/uavdet_fast_multigpu_dota/last_checkpoint)
+    python3 launch_train.py --dataset dota1.0 --config configs/uavdet/uavdet_dota_finetune_stage2.py \
+        --num-gpus 1 --batch-size 8 --effective-batch 16 --data-root $R --cfg-options load_from=$CK \
+      && python3 launch_train.py --dataset dota1.0 --config configs/uavdet/uavdet_dota_finetune_stage2.py \
+        --eval-split val --batch-size 8 --data-root $R
+
+    python3 launch_train.py --dataset dota1.0 --config configs/uavdet/uavdet_dota_finetune_stage2_trainval.py \
+        --num-gpus 1 --batch-size 8 --effective-batch 16 --data-root $R --cfg-options load_from=$CK \
+      && python3 launch_train.py --dataset dota1.0 --config configs/uavdet/uavdet_dota_finetune_stage2_trainval.py \
+        --eval-split test --batch-size 8 --data-root $R
+
+- **Work dirs:** `$R/work_dirs/uavdet_dota_finetune_stage2[_trainval]/`. The 100-epoch run is not touched.
+- **After a crash:** re-run the same training command with `--resume` added.
+- **In the paper:** report each fine-tuned model as its own row (stage-2 fine-tune; train or train+val), next to the 100-epoch single-scale result.
+
 ## Results zip (test split, both datasets)
 
 - **What it is:** every test run also writes one zip with:
