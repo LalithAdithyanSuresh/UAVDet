@@ -1759,6 +1759,16 @@ def split_name(args, split):
     return SPLIT_NAMES[args.dataset][split]
 
 
+def eval_output_flags(args):
+    """Pass-through flags shared by both eval scripts."""
+    flags = []
+    if args.zip_results:
+        flags.append("--zip-results")  # draw boxes on every image of the split + zip (test does this anyway)
+    if args.reuse_predictions:
+        flags.append("--from-pkl")  # reuse predictions_<split>.pkl from an earlier run; infers if it is missing
+    return flags
+
+
 def resolve_work_dir(args, state):
     wd = args.work_dir or read_max_epochs(state, os.path.join(REPO, args.config), [])[1]
     if not wd:
@@ -1964,6 +1974,7 @@ def run_evaluation_visdrone(args, state, notifier, split):
         cmd += ["--tta", "--tta-max-dets", str(args.tta_max_dets)]
     cmd += ["--progress-every", str(args.progress_every), "--images-every", str(args.images_every),
             "--gallery", str(args.gallery), "--workers", str(eval_workers(args, state, 640, bs))]
+    cmd += eval_output_flags(args)
     suffix = ("" if args.density_score_at_test else "_nodensmul") + ("_tta" if args.tta else "")
     out_dir = os.path.join(work_dir, "deep_evaluation", split)
 
@@ -2041,6 +2052,7 @@ def run_evaluation_dota(args, state, notifier, split):
            "--workers", str(eval_workers(args, state, 1024, args.batch_size or 8))]
     if raw_lbls:
         cmd += ["--raw-labels", raw_lbls]
+    cmd += eval_output_flags(args)
     if args.density_score_at_test:
         cmd.append("--density-mul")
     tag = f"dota_{split}"
@@ -2185,6 +2197,12 @@ def parse_args(argv=None):
                         "are coalesced (ntfy.sh rate-limits bursts)")
     e.add_argument("--progress-priority", default="low", choices=sorted(Notifier.PRIORITY),
                    help="ntfy priority of progress messages and images ('low' = no sound)")
+    e.add_argument("--zip-results", action="store_true",
+                   help="also draw boxes on every val image and zip them with the predictions and metrics "
+                        "(test always does this)")
+    e.add_argument("--reuse-predictions", action="store_true",
+                   help="skip inference and reuse the predictions saved by an earlier eval of the same split "
+                        "(re-scores, redraws and re-zips in minutes)")
     e.add_argument("--density-score-at-test", action="store_true",
                    help="multiply the density map into the class score (ablation A6; off in the paper)")
 

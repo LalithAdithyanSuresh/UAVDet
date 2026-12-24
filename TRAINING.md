@@ -163,7 +163,16 @@ python3 launch_train.py --dataset dota1.0 --eval-split test --data-root /home/jo
 - **Where:**
   - VisDrone: `<work_dir>/deep_evaluation/test/results_visdrone_test_nodensmul.zip`
   - DOTA: `<work_dir>/deep_evaluation/dota_test/results_dota_test.zip`
-- **Options:** `--no-zip` to skip; for val, run `tools/eval_dota.py` / `tools/deep_eval_visdrone.py` with `--zip-results`.
+- **Val too:** add `--zip-results` to the launcher's eval command. Add `--reuse-predictions` as well to skip
+  inference and reuse the predictions from the earlier run of that split (only merging, scoring, drawing and
+  zipping run again: minutes instead of the full inference):
+
+      python3 launch_train.py --dataset dota1.0 --eval-split val --zip-results --reuse-predictions \
+          --data-root /home/jovyan/work/UAVDet-data
+
+  The zip is then `deep_evaluation/dota_val/results_dota_val.zip` (or `val/results_visdrone_val_nodensmul.zip`),
+  with ground truth drawn too.
+- **Skip it:** `--no-zip` on the eval scripts.
 
 ## Speed settings in the fast config
 
