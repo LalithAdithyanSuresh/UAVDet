@@ -185,6 +185,18 @@ Each starts from the 100-epoch checkpoint and evaluates when it finishes (1 GPU,
 - **After a crash:** re-run the same training command with `--resume` added.
 - **In the paper:** report each fine-tuned model as its own row (stage-2 fine-tune; train or train+val), next to the 100-epoch single-scale result.
 
+## Baseline: RTMDet-tiny on DOTA v1.0
+
+`configs/rtmdet/rtmdet_tiny_scratch_dota.py` is the standard RTMDet-tiny (about 4.8M parameters), trained **from scratch** like BASS-Det. Everything except the model comes from `uavdet_fast_multigpu_dota.py`: the tiles, augmentation, 100-epoch schedule, optimizer, EMA, effective batch 64 and evaluation. Its results go to `work_dirs/rtmdet_tiny_scratch_dota/`.
+
+    R=/home/jovyan/work/UAVDet-data
+    C=configs/rtmdet/rtmdet_tiny_scratch_dota.py
+    python3 launch_train.py --dataset dota1.0 --config $C --num-gpus 1 --batch-size 8 --data-root $R && \
+    python3 launch_train.py --dataset dota1.0 --config $C --eval-split val  --data-root $R && \
+    python3 launch_train.py --dataset dota1.0 --config $C --eval-split test --data-root $R --zip-results
+
+Upload the test run's `Task2_submission_test.zip` to the DOTA server (Task 2), as for BASS-Det. If training stops, add `--resume` to the first command.
+
 ## Qualitative figure for the paper
 
 `tools/qualitative_figure.py` runs UAVDet and BASS-Det on the same VisDrone images and writes `fig_qualitative.pdf` / `.png`. The five columns are: ground truth, UAVDet, BASS-Det, the stride-8 gate map s, and the density map M. It also writes `fig_qualitative.json` with per-image counts (correct, false positives, missed).

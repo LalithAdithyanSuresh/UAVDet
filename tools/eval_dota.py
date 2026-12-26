@@ -69,7 +69,10 @@ def run_inference(args, save_dir, pkl_path, ann_file, img_dir, n_tiles):
     register_all_modules(init_default_scope=True)
     cfg.load_from = args.checkpoint
     cfg.work_dir = save_dir
-    if not args.density_mul and "bbox_head" in cfg.model:
+    is_density_head = "Density" in str(cfg.model.get("bbox_head", {}).get("type", ""))
+    if args.density_mul and not is_density_head:
+        raise SystemExit("--density-mul needs a density head; this model has none")
+    if not args.density_mul and is_density_head:  # plain heads (e.g. RTMDet baseline) have no such option
         cfg.model.bbox_head.use_density_at_test = False
     root = args.tiles_root.rstrip("/") + "/"
     cfg.test_dataloader.batch_size = args.batch_size
