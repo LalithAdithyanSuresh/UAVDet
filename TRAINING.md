@@ -185,6 +185,20 @@ Each starts from the 100-epoch checkpoint and evaluates when it finishes (1 GPU,
 - **After a crash:** re-run the same training command with `--resume` added.
 - **In the paper:** report each fine-tuned model as its own row (stage-2 fine-tune; train or train+val), next to the 100-epoch single-scale result.
 
+## Qualitative figure for the paper
+
+`tools/qualitative_figure.py` runs UAVDet and BASS-Det on the same VisDrone images and writes `fig_qualitative.pdf` / `.png`. The five columns are: ground truth, UAVDet, BASS-Det, the stride-8 gate map s, and the density map M. It also writes `fig_qualitative.json` with per-image counts (correct, false positives, missed).
+
+- **Image choice:** a fixed rule, not results: the most crowded val images, each zoomed onto its most crowded region.
+- **UAVDet checkpoint:** if it has no scale-axis-scan weights, its neck is built without the scan.
+
+      .venv/bin/python tools/qualitative_figure.py \
+          --ours-ckpt work_dirs/uavdet_a6000_2gpu_visdrone/epoch_200.pth \
+          --base-ckpt work_dirs/uavdet_m_8xb32-200e_visdrone/epoch_200.pth --n 3 --out-dir paper_figures
+
+- **Options:** `--image-ids` picks images by hand, `--crop 1` shows full images, `--score-thr` changes the box threshold (default 0.3).
+- **Into the paper:** copy `fig_qualitative.pdf` into the paper's `figures/` folder. The paper includes it automatically.
+
 ## Results zip (test split, both datasets)
 
 - **What it is:** every test run also writes one zip with:
