@@ -1,9 +1,10 @@
 # ==============================================================================
 # UAVDet V1 - DOTA v1.0 stage-2 fine-tuning (train split only)
 # ==============================================================================
-# Starts from the finished 100-epoch DOTA model (pass its checkpoint with
-#   --cfg-options load_from=<work_dirs/uavdet_fast_multigpu_dota/epoch_100.pth>)
-# and fine-tunes it with the recipe that worked on VisDrone (uavdet_finetune_stage2.py):
+# Starts automatically from the latest checkpoint of the 100-epoch DOTA run
+# (work_dirs/uavdet_fast_multigpu_dota, found next to this run's work dir; see
+# `finetune_from` below and tools/train.py) and fine-tunes it with the recipe
+# that worked on VisDrone (uavdet_finetune_stage2.py):
 #
 #   1. Clean images only: no Mosaic / MixUp from the first iteration (the
 #      100-epoch run only had them off for its last 10 epochs).
@@ -76,7 +77,13 @@ custom_hooks = [
         priority=51),
 ]
 
-load_from = None  # set with --cfg-options load_from=...
+# Weights to start from: the latest checkpoint (last_checkpoint pointer) of the
+# 100-epoch run's work dir, a sibling of this run's work dir. Weights only: the
+# fine-tune schedule starts at epoch 0. --cfg-options load_from=X.pth overrides it.
+# After a crash, --resume continues this fine-tune from its own last checkpoint
+# (or, if it crashed before saving one, starts again from these weights).
+finetune_from = 'uavdet_fast_multigpu_dota'
+load_from = None
 resume = False
 
 work_dir = './work_dirs/uavdet_dota_finetune_stage2'

@@ -2,6 +2,7 @@
 import argparse
 import copy
 import gc
+import glob
 import importlib.machinery
 import logging
 import math
@@ -397,6 +398,53 @@ def auto_select_batch_size(cfg, use_amp=False, vram_safety_ratio=0.78):
     return cfg
 
 
+def _latest_checkpoint(work_dir):
+    """mmengine's `last_checkpoint` pointer in work_dir, else the newest *.pth there, else None."""
+    ptr = osp.join(work_dir, 'last_checkpoint')
+    if osp.isfile(ptr):
+        with open(ptr) as f:
+            path = f.read().strip()
+        for cand in (path, osp.join(work_dir, osp.basename(path))):
+            if cand and osp.isfile(cand):
+                return osp.abspath(cand)
+    pths = glob.glob(osp.join(work_dir, '*.pth'))
+    return osp.abspath(max(pths, key=osp.getmtime)) if pths else None
+
+
+def _apply_finetune_from(cfg):
+    """Fine-tune configs set `finetune_from`: a checkpoint file, or a work dir (absolute, or the
+    name of a sibling of this run's work dir) whose latest checkpoint to start from.
+
+    - This run already has a checkpoint and --resume was given: resume it (optimizer, epoch, EMA).
+    - Otherwise: load the pretrained weights only and start the fine-tune schedule at epoch 0.
+      This also covers a retry that crashed before the first fine-tune checkpoint, which would
+      otherwise "resume" from nothing and silently train from random weights.
+    An explicit load_from (--cfg-options load_from=...) wins over finetune_from.
+    """
+    src = cfg.get('finetune_from', None)
+    if not src:
+        return
+    if cfg.get('resume', False) and _latest_checkpoint(cfg.work_dir):
+        return  # mmengine resumes from this run's own latest checkpoint
+    if cfg.get('load_from', None):
+        ck = cfg.load_from
+    elif osp.isfile(src):
+        ck = osp.abspath(src)
+    else:
+        src_dir = src if osp.isabs(src) or osp.isdir(src) else \
+            osp.join(osp.dirname(osp.abspath(cfg.work_dir)), src)
+        ck = _latest_checkpoint(src_dir)
+        if ck is None:
+            raise FileNotFoundError(
+                f'finetune_from={src!r}: no checkpoint in {src_dir}. Pass '
+                f'--cfg-options load_from=/path/to/epoch_N.pth')
+    if not osp.isfile(ck):
+        raise FileNotFoundError(f'Fine-tune checkpoint {ck} does not exist.')
+    cfg.load_from = ck
+    cfg.resume = False
+    print(f'[UAVDet] Fine-tuning from {ck} (weights only; schedule starts at epoch 0)', flush=True)
+
+
 def main():
     args = parse_args()
 
@@ -434,6 +482,8 @@ def main():
     elif args.resume is not None:
         cfg.resume = True
         cfg.load_from = args.resume
+
+    _apply_finetune_from(cfg)
 
     if not args.no_auto_bs:
         cfg = auto_select_batch_size(cfg, use_amp=args.amp)

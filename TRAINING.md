@@ -168,21 +168,23 @@ There are two configs:
 | `configs/uavdet/uavdet_dota_finetune_stage2.py` | train | val numbers for the paper (val stays held out) |
 | `configs/uavdet/uavdet_dota_finetune_stage2_trainval.py` | train + val | the test-server submission, as Mask OBB and most Task 2 entries do. Its val score is not held out |
 
-Each starts from the 100-epoch checkpoint and evaluates when it finishes (1 GPU, batch 8, a weight update every 2 batches = effective batch 16, as in the VisDrone stage 2):
+Each config starts by itself from the **latest checkpoint of the DOTA run** (`work_dirs/uavdet_fast_multigpu_dota/last_checkpoint`, e.g. `epoch_86.pth`; weights only, the 20-epoch schedule starts at epoch 0). Nothing to pass. It evaluates when it finishes (1 GPU, batch 8, a weight update every 2 batches = effective batch 16, as in the VisDrone stage 2):
 
-    R=/home/jovyan/work/UAVDet-data; CK=$(cat $R/work_dirs/uavdet_fast_multigpu_dota/last_checkpoint)
+    R=/home/jovyan/work/UAVDet-data
     python3 launch_train.py --dataset dota1.0 --config configs/uavdet/uavdet_dota_finetune_stage2.py \
-        --num-gpus 1 --batch-size 8 --effective-batch 16 --data-root $R --cfg-options load_from=$CK \
+        --num-gpus 1 --batch-size 8 --effective-batch 16 --data-root $R --retry-on-crash \
       && python3 launch_train.py --dataset dota1.0 --config configs/uavdet/uavdet_dota_finetune_stage2.py \
         --eval-split val --batch-size 8 --data-root $R
 
     python3 launch_train.py --dataset dota1.0 --config configs/uavdet/uavdet_dota_finetune_stage2_trainval.py \
-        --num-gpus 1 --batch-size 8 --effective-batch 16 --data-root $R --cfg-options load_from=$CK \
+        --num-gpus 1 --batch-size 8 --effective-batch 16 --data-root $R --retry-on-crash \
       && python3 launch_train.py --dataset dota1.0 --config configs/uavdet/uavdet_dota_finetune_stage2_trainval.py \
-        --eval-split test --batch-size 8 --data-root $R
+        --eval-split test --batch-size 8 --data-root $R --zip-results
 
+- **Check it picked the right weights:** the log prints `[UAVDet] Fine-tuning from .../epoch_86.pth` before the first iteration.
+- **Another checkpoint:** add `--cfg-options load_from=/path/to/epoch_N.pth`.
 - **Work dirs:** `$R/work_dirs/uavdet_dota_finetune_stage2[_trainval]/`. The 100-epoch run is not touched.
-- **After a crash:** re-run the same training command with `--resume` added.
+- **After a crash:** re-run the same training command with `--resume` added. It continues the fine-tune from its own last checkpoint; if it crashed before the first one, it starts again from the DOTA weights (never from random weights).
 - **In the paper:** report each fine-tuned model as its own row (stage-2 fine-tune; train or train+val), next to the 100-epoch single-scale result.
 
 ## Baseline: RTMDet-tiny on DOTA v1.0
